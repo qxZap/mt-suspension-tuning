@@ -48,6 +48,7 @@
 #include <string>
 #include <vector>
 #include "../include/mt_plugin.hpp"
+#include "qx_panel.hpp"
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
 
@@ -108,17 +109,17 @@ static const double PI = 3.14159265358979;
 
 // ---- engine ----
 static uintptr_t cVeh, cWheel, cMesh, fAdd, fFinish, fSetMesh, fMobility, fCollision, fShadow, fSetMaterial, fXf, fAttach, fDestroy, fSetVisComp;
-static int oWheelVis = -1;   // MTVehicle.WheelVisualComponent: the vehicle's own drawing of its wheels
 static uintptr_t fMeshBounds, fLoc, fCompLoc, fCamMgr, fCamLoc, gameplayCDO, fMakeMid, matCDO, fMidColor, fToName, stringCDO;
 static uintptr_t fPath, fRef, fLoad, systemCDO, fRendered;
 static int oParts = -1, oPartKey = -1, oPartSlot = -1, partSize;
 static int oId = -1;  // MTVehicle.Net_VehicleId: the key of a car's Tuning settings
 static bool kPaintSlots = true, kDirt = true, kSpin = true;  // [SuspensionTuning] PaintSlots / Dirt / Spin
 static bool kAlignment = true;   // [SuspensionTuning] Alignment: the camber and the toe on the wheel
+static bool kDebug = false;  // [SuspensionTuning] Debug=1: the per-wheel status, sync, paint probe and colour dumps (12-18: off for play)
 static bool kTireVisual = true;  // [SuspensionTuning] TyreVisual: the plugin draws the tyre, so the camber sticks
 // The caster is the game's own (CasterDegree on the wheel); the camber and the toe the game has not, so they
 // are added to the wheel's rotation.
-static int oCaster = -1;
+static int oCaster = -1, oSteer = -1;
 static int kSettleMs = 10000;                                // [SuspensionTuning] SettleSeconds
 static const char* volatile gStep = "-";  // what the tick is doing, for a fault's log line
 static int oBodyColors = -1, oColSlot, oColColor, colSize, oDiffComp = -1, oShaftComp = -1;  // paint, and whether a wheel is driven
@@ -385,13 +386,37 @@ static Ref makePiece(uintptr_t actor, uintptr_t parent, uintptr_t mesh, int mat)
     return refOf(c);
 }
 
+// A NaN or a zero/infinite scale reaches the GPU as NaN pixels, which the ESC menu's and the HUD's background blur
+// smear purple across the screen (12-17, "purple ... in car on ESC"). Such a frame is skipped: the piece keeps its last.
+static bool sane(V& v) {
+    for (double* c : {&v.x, &v.y, &v.z}) {
+        if (!std::isfinite(*c) || fabs(*c) > 1e5) {
+            static int told;
+            if (told++ < 8) MT_LOG("guard: a piece got a broken transform (%g %g %g), frame skipped", v.x, v.y, v.z);
+            return false;
+        }
+    }
+    return true;
+}
+static bool saneScale(V& s) {
+    if (!sane(s)) return false;
+    for (double* c : {&s.x, &s.y, &s.z}) if (fabs(*c) < 1e-3) {
+        static int told;
+        if (told++ < 8) MT_LOG("guard: a piece got a zero scale (%g %g %g), held at 0.001", s.x, s.y, s.z);
+        *c = *c < 0 ? -1e-3 : 1e-3;
+    }
+    return true;
+}
+
 // Puts a mesh whose local box is `b` so that box is centred at `at`, turned by q, `size` big.
 static void put(const Ref& c, const Box& b, V at, Q q, V size) {
     if (!usable(c)) return;
     alignas(16) static unsigned char p[0x400];
     memset(p, 0, sizeof p);
     V s{size.x / b.size.x, size.y / b.size.y, size.z / b.size.z};
+    if (!saneScale(s)) return;
     V t = sub(at, rot(q, V{b.centre.x * s.x, b.centre.y * s.y, b.centre.z * s.z}));
+    if (!sane(t) || !std::isfinite(q.x + q.y + q.z + q.w)) return;
     double xf[12] = {q.x, q.y, q.z, q.w, t.x, t.y, t.z, 0, s.x, s.y, s.z, 0};
     memcpy(p + pXf, xf, sizeof xf);
     p[pXfTeleport] = 1;
@@ -400,7 +425,7 @@ static void put(const Ref& c, const Box& b, V at, Q q, V size) {
 
 // Puts a mesh with its own origin at `at`, turned by q, scaled by s (no box fitting).
 static void place(const Ref& c, V at, Q q, V s) {
-    if (!usable(c)) return;
+    if (!usable(c) || !saneScale(s) || !sane(at) || !std::isfinite(q.x + q.y + q.z + q.w)) return;
     alignas(16) static unsigned char p[0x400];
     memset(p, 0, sizeof p);
     double xf[12] = {q.x, q.y, q.z, q.w, at.x, at.y, at.z, 0, s.x, s.y, s.z, 0};
@@ -469,6 +494,7 @@ struct Corner {
     double R, W, cIn, eIn;
     bool prop;      // the shock is the attachment's mesh, not a cylinder
     bool driven;    // has a differential or drive shaft: gets a half-shaft
+    bool steers;    // MHWheelComponent.bSteer (or its reverse/5th-wheel/tag-axle siblings, same byte)
     Ref mid[8];     // this corner's own material per paint entry: its wheel's dirt differs from the others'
     DWORD dirtAt = 0;
     bool haveStraight = false; double straightX = 0, straightY = 0;  // the hub's x, y while not steered
@@ -480,12 +506,18 @@ struct Corner {
     // to the middle of the lower arm. The end is taken once (on the body); the drop link keeps its length and swings
     V armMid{}, swayEnd{}; bool haveArm = false, haveSway = false, posed = false; double dropRun = 0, swayW = 1;
     int axle;       // 0 = the front axle, counted back: the Tuning section's "Axle 1, 2, ..."
+    uintptr_t tyreMat[6] = {}; DWORD tyreMatAt = 0;  // the wheel's live materials, mirrored on the drawn tyre
+    uintptr_t sim = 0; bool simTried = false; DWORD simAt = 0;  // the game's physics block for this wheel (camber physics), looked for every 2 s until found: a car just spawned has none yet
 };
+static const int MAXAXLE = 20;  // a heavy trailer has 18 (the user, 12-22); was 8, and axles past it took axle 1's setup
 struct Car {
     Ref veh; std::vector<Corner> corners; long long id = 0;
-    int axles = 0; bool axleDriven[8] = {};
+    int axles = 0; bool axleDriven[MAXAXLE] = {}, axleSteer[MAXAXLE] = {};
     DWORD bornAt = 0;  // when it was decorated: its paint maps are left alone for a while
-    bool wheelVisHidden = false;  // the vehicle's own drawing of its wheels is hidden
+    bool tyresWanted = false;     // a camber or toe was set when it was decorated: a change re-decorates it
+    bool drop = false;            // out of range (or re-decorating): its pieces go, its wheels come back
+    DWORD flipAt = 0;             // when its camber/toe first differed from how it was decorated
+    V lastPos{}; DWORD lastPosAt = 0; double kmh = 0;  // its speed, for the camber physics fade
     DWORD resentAt = 0; int kitMm = 0, kitMat = M_GREY; std::string kit = "?";
     uint32_t paint[NPAINT] = {};  // FColor as painted, 0 = not painted
     Ref mid[NPAINT];              // this car's own material per painted slot
@@ -494,11 +526,10 @@ struct Car {
 // ---- Tuning > Brakes & Suspension: where the pieces sit, per car and axle (2026-11-09, the user: "so the whole
 // thing fits nicely" on a supercar's inboard suspension as well as a truck's). Stored in suspension_tuning.ini,
 // [Vehicle<id>] Front.<key> / Rear.<key>, as spin-box steps.
-enum { F_AXLE, F_BRAKE, F_SPACER, F_UPIN, F_UPUP, F_LOWIN, F_LOWUP, F_TOPIN, F_TOPUP, F_TOPFWD, F_SIZE, F_ARMIN, F_ARMUP, F_ARMSPREAD, F_CVOFF, F_SPSIZE, F_HIDE, F_CAMBER, F_TOE, F_CASTER, NFIT };
-static const int MAXAXLE = 8;
+enum { F_AXLE, F_BRAKE, F_SPACER, F_UPIN, F_UPUP, F_LOWIN, F_LOWUP, F_TOPIN, F_TOPUP, F_TOPFWD, F_SIZE, F_ARMIN, F_ARMUP, F_ARMSPREAD, F_CVOFF, F_SPSIZE, F_HIDE, F_CAMBER, F_TOE, F_CASTER, F_ACKER, F_PRESS, F_FORCE, F_DISC, NFIT };
 static const struct { const wchar_t* label; const wchar_t* key; int top, def; double zero, step; const wchar_t* unit; } FIT[NFIT] = {
     {L"Axle (* driven)", L"Axle", MAXAXLE - 1, 0, 0, 1, nullptr},
-    {L"Brake position (out)", L"Brake", 400, 200, -100, 0.5, L"cm"},
+    {L"Brake position", L"Brake", 400, 200, -100, 0.5, L"cm"},
     {L"Spacer length", L"Spacer", 400, 200, -100, 0.5, L"cm"},
     {L"Upper mount inboard", L"UpIn", 400, 200, -100, 0.5, L"cm"},
     {L"Upper mount height", L"UpUp", 400, 200, -100, 0.5, L"cm"},
@@ -508,9 +539,9 @@ static const struct { const wchar_t* label; const wchar_t* key; int top, def; do
     {L"Coilover top height", L"TopUp", 200, 100, -100, 1, L"cm"},
     {L"Coilover top forward", L"TopFwd", 200, 100, -100, 1, L"cm"},
     {L"Coilover size", L"Size", 50, 10, 0.5, 0.05, L"x"},
-    {L"Lower arm pivot inboard", L"ArmIn", 200, 100, -100, 1, L"cm"},
-    {L"Lower arm pivot height", L"ArmUp", 200, 100, -100, 1, L"cm"},
-    {L"Lower arm mount spacing", L"ArmSpreadCm", 150, 50, 0, 1, L"cm"},  // 0 joins the two mounts into one (8 bits: the 5 words are full)
+    {L"Arm pivot inboard", L"ArmIn", 200, 100, -100, 1, L"cm"},
+    {L"Arm pivot height", L"ArmUp", 200, 100, -100, 1, L"cm"},
+    {L"Arm mount spacing", L"ArmSpreadCm", 150, 50, 0, 1, L"cm"},  // 0 joins the two mounts into one (8 bits: the 5 words are full)
     {L"Shaft joint position", L"CvOff", 200, 20, -10, 0.5, L"cm"},
     {L"Spacer size", L"SpacerSize", 50, 10, 0.5, 0.05, L"x"},
     // 2026-11-12, the user: "configure it ... enabled on and off" -- and then: only "for vehicles that I own and I go
@@ -520,13 +551,25 @@ static const struct { const wchar_t* label; const wchar_t* key; int top, def; do
     // The alignment (2026-11-17, the user: "we have width, tuning radius ... but we don't have camber and toe").
     // They go at the END of the table: the values are packed into the vehicle's own saved bits, and a new
     // entry in the middle would shift every one of them.
-    {L"Camber (deg)", L"Camber", 140, 90, -45.0, 0.5, L"deg"},  // -45 (top in) to +25; the default 0
-    {L"Toe (deg)", L"Toe", 100, 50, -10.0, 0.2, L"deg"},        // -10 to +10; the default 0
-    {L"Caster (deg)", L"Caster", 100, 50, -10.0, 0.2, L"deg"}}; // -10 to +10; the default 0
+    {L"Camber", L"Camber", 140, 90, -45.0, 0.5, L"deg"},  // -45 (top in) to +25; the default 0
+    {L"Toe", L"Toe", 100, 50, -10.0, 0.2, L"deg"},        // -10 to +10; the default 0
+    {L"Caster", L"Caster", 100, 50, -10.0, 0.2, L"deg"},  // -10 to +10; the default 0
+    // Ackermann (2026-12-20, the user: for drift, "the more Ackermann, the more one of the wheels is gonna turn more than
+    // the other"). Whole car, steering wheels only: it is the game's own MTVehicle.ParallelSteering. 0 = Stock (the car's
+    // own value, and what every older save unpacks to), 1..51 = -100 % (anti: the outer wheel turns more) to +150 %.
+    {L"Ackermann", L"Ackermann", 51, 0, -105.0, 5.0, L"%"},
+    // Tyre pressure (2026-12-22, the user: "it's time to add it"). Per axle, a share of the tyre's own nominal pressure:
+    // 0 = Stock (and every older save), 1..41 = 50 % .. 150 %. Last in the table, like the alignment, so nothing saved moves.
+    {L"Tyre pressure", L"Pressure", 41, 0, 47.5, 2.5, L"%"},
+    // The brakes (2026-12-22, the user: "missing some things about the brakes"). Per axle, 0 = Stock like the pressure: the
+    // braking force 50 .. 150 % (front against back is the brake balance) and the drawn disc and caliper 70 .. 130 %.
+    // These fill the 7 saved words to the last bit (168): one more setting needs an 8th word.
+    {L"Brake force", L"BrakeForce", 41, 0, 47.5, 2.5, L"%"},
+    {L"Brake disc size", L"DiscSize", 31, 0, 68, 2, L"%"}};
 struct Fit { int v[MAXAXLE][NFIT]; };
-struct Geo { double spSize = 1, cvOff = 0, spread = 1, brake = 0, spacer = 0, upIn = 0, upUp = 0, lowIn = 0, lowUp = 0, topIn = 0, topUp = 0, topFwd = 0, size = 1, armIn = 0, armUp = 0, camber = 0, toe = 0, caster = 0; };
+struct Geo { double discSize = 1, spSize = 1, cvOff = 0, spread = 1, brake = 0, spacer = 0, upIn = 0, upUp = 0, lowIn = 0, lowUp = 0, topIn = 0, topUp = 0, topFwd = 0, size = 1, armIn = 0, armUp = 0, camber = 0, toe = 0, caster = 0; };
 static std::map<long long, Fit> fits;
-static const int FIT_WORDS = 6;  // 24-bit words per axle (6 since the spacer size row: 5 held 120 bits)
+static const int FIT_WORDS = 7;  // 24-bit words per axle; the alignment rows made it 145 bits, 6 words dropped caster's top bit (12-18)
 static int bitsOf(int top) { int b = 0; while ((1 << b) <= top) b++; return b; }
 static void packAxle(const int* v, uint32_t out[FIT_WORDS]) {
     uint64_t acc = 0; int have = 0, w = 0;
@@ -569,7 +612,7 @@ static bool readCarFit(uintptr_t v, Fit& out) {
     int n = get<int>(v + oBodyColors + 8);
     uint32_t words[MAXAXLE][FIT_WORDS] = {};
     int got[MAXAXLE] = {};
-    for (int e = 0; d && e < n && e < 200; e++) {
+    for (int e = 0; d && e < n && e < 400; e++) {
         uintptr_t c = d + (uintptr_t)e * colSize;
         int a, w;
         if (get<uint32_t>(c + oColSlot + 4) || !isFitWord(get<uint32_t>(c + oColSlot), a, w)) continue;
@@ -579,19 +622,22 @@ static bool readCarFit(uintptr_t v, Fit& out) {
     bool any = false;
     for (int a = 0; a < MAXAXLE; a++) {
         for (int i = 1; i < NFIT; i++) out.v[a][i] = FIT[i].def;
-        if (got[a] == (1 << FIT_WORDS) - 1) { unpackAxle(words[a], out.v[a]); any = true; }
+        if ((got[a] & 0x3F) == 0x3F) { unpackAxle(words[a], out.v[a]); any = true; }  // a car saved with 6 words reads its 7th as 0
     }
     return any;
 }
 static uintptr_t fSendFit, fGetPCFit;
+// What was last sent per car: until the server sends it back, the car still carries the old words, and reading those
+// put the old values back on the page (12-18, Tommy: values jumping -14 -> +25 -> -13 on a server).
+static std::map<long long, std::pair<Fit, DWORD>> sentFits;
 static int pSendVeh = -1, pSendCus = -1, oCustom = -1, custSize = 0;
 // The car's list goes back whole -- its own colours, the paint, plates, the tune -- with our words replaced.
 static void sendFit(uintptr_t v, const Fit& k, int axles) {
     if (!fSendFit || !fGetPCFit || pSendVeh < 0 || pSendCus < 0 || oCustom < 0 || custSize <= 0 || custSize > 0x200 || colSize > 0x40) return;
     uintptr_t d = get<uintptr_t>(v + oBodyColors);
     int n = get<int>(v + oBodyColors + 8), have = 0;
-    if (n < 0 || n > 200) return;
-    static unsigned char list[0x40 * 260];
+    if (n < 0 || n > 400) return;
+    static unsigned char list[0x40 * (400 + MAXAXLE * FIT_WORDS)];
     for (int e = 0; d && e < n; e++) {
         uintptr_t c = d + (uintptr_t)e * colSize;
         int a, w;
@@ -621,6 +667,7 @@ static void sendFit(uintptr_t v, const Fit& k, int axles) {
     struct { void* data; int num, max; } colors = {list, have, have};
     memcpy(q + pSendCus + (oBodyColors - oCustom), &colors, sizeof colors);
     api->process_event(pc.ret, fSendFit, q);
+    if (oId >= 0) sentFits[get<long long>(v + oId)] = {k, GetTickCount() + 15000};
     MT_LOG("Brakes & Suspension: %d axles saved on the car (%d colours in its list)", axles, have);
 }
 static std::wstring fitSection(long long id) { return L"Vehicle" + std::to_wstring(id); }
@@ -644,14 +691,17 @@ static Fit& fitOf(long long id) {
         }
     return fits[id] = k;
 }
+static int axlesOf(long long id);
 static void saveFitIni(long long id) {
     if (id <= 0) return;
     const Fit& k = fitOf(id);
-    for (int a = 0; a < MAXAXLE; a++)
+    int axles = axlesOf(id);  // only the ones it has: 20 axles are 420 keys
+    for (int a = 0; a < axles; a++)
         for (int i = 1; i < NFIT; i++)
             iniSet(L"suspension_tuning.ini", fitSection(id).c_str(), (L"Axle" + std::to_wstring(a + 1) + L"." + FIT[i].key).c_str(), std::to_wstring(k.v[a][i]).c_str(), true);
 }
 static double fitNum(const Fit& k, int a, int i) { return FIT[i].zero + FIT[i].step * k.v[a][i]; }
+static bool axleSteers(long long id, int axle);
 static Geo geoOf(long long id, int axle) {
     const Fit& k = fitOf(id);
     int a = axle < 0 ? 0 : axle >= MAXAXLE ? MAXAXLE - 1 : axle;
@@ -661,9 +711,11 @@ static Geo geoOf(long long id, int axle) {
     g.topIn = fitNum(k, a, F_TOPIN); g.topUp = fitNum(k, a, F_TOPUP); g.topFwd = fitNum(k, a, F_TOPFWD);
     g.size = fitNum(k, a, F_SIZE); g.armIn = fitNum(k, a, F_ARMIN); g.armUp = fitNum(k, a, F_ARMUP);
     g.spread = fitNum(k, a, F_ARMSPREAD); g.cvOff = fitNum(k, a, F_CVOFF); g.spSize = fitNum(k, a, F_SPSIZE);
+    g.discSize = k.v[a][F_DISC] ? fitNum(k, a, F_DISC) / 100 : 1;
     // alignment off: a straight wheel, whatever is saved (the missing rows once saved their minimum, -45 deg camber)
     if (kAlignment) { g.camber = fitNum(k, a, F_CAMBER); g.toe = fitNum(k, a, F_TOE); g.caster = fitNum(k, a, F_CASTER); }
     else g.camber = g.toe = g.caster = 0;
+    if (!axleSteers(id, a)) g.caster = 0;  // caster leans a wheel as it steers; on a fixed wheel it only wobbled (12-20, the user)
     return g;
 }
 
@@ -913,6 +965,12 @@ static void addBodyColors(uintptr_t v) {
     MT_LOG("%s: %d brake/suspension colours added to the car's paint", objName(classOf(v)).c_str(), need);
 }
 static std::vector<Car> cars;
+static int axlesOf(long long id) { for (auto& c : cars) if (c.id == id && c.axles > 0) return c.axles; return 8; }
+static bool axleSteers(long long id, int axle) {  // unknown car or no bSteer: assume it steers
+    if (oSteer < 0) return true;
+    for (auto& c : cars) if (c.id == id) return axle < 0 || axle >= MAXAXLE || c.axleSteer[axle];
+    return true;
+}
 
 // The wheel's axle in its parent's space: FRotationMatrix's Y axis, which the spin (pitch) leaves alone.
 // The camber and the toe are the plugin's own, so they are taken off again here: they tilt the axle
@@ -947,14 +1005,33 @@ static void measure(Corner& k, V scale) {
     k.eIn = lo > hi ? lo : hi;
 }
 
+// A tyre tilted about its middle sinks its low edge into the road: lowest point R cos a + W/2 sin a below the hub
+// instead of R. A real one stands on its contact patch, so the drawn tyre and the hub's parts are lifted by the
+// difference (12-16, the user's screenshot: a stanced NSX's tyres through the ground). The game's wheel is not moved.
+static double tyreLift(const Corner& k, double lean) {
+    double a = fabs(lean);
+    if (a < 1e-4) return 0;
+    double lift = k.R * cos(a) + k.W * 0.5 * sin(a) - k.R;
+    return lift > 0 ? lift : 0;
+}
 static void pose(Corner& k, V hub, double steer, int kitMm, const Geo& g);
 static void pose(Corner& k, V hub, double steer, int kitMm, const Geo& g) {
+    // The hub's frame: the steer, then the alignment the tyre is drawn with (placeTyre) -- camber about the steered
+    // forward axis, caster as a lean into the turn, toe about up -- so the knuckle, disc and caliper lean and turn with
+    // the tyre, and only the disc spins (12-16, the user: "the brakes should be moving along with the wheels").
     Q qs = axisAngle({0, 0, 1}, steer);
+    {
+        V f = rot(qs, V{1, 0, 0});
+        double lean = (-k.side * g.camber - g.caster * sin(steer)) * PI / 180, toe = -k.side * g.toe * PI / 180;
+        qs = qmul(axisAngle(V{0, 0, 1}, toe), qmul(axisAngle(f, lean), qs));
+        hub.z += tyreLift(k, lean);
+    }
     V in = rot(qs, {0, -k.side, 0}), up{0, 0, 1};
     double R = k.R;
     // brake: disc inside the rim, caliper at the top rear of it
     // a kit's disc as a share of the tyre radius, so it fills the rim on any car: 320 / 360 / 400 mm
     double rd = kitMm >= 400 ? R * 0.64 : kitMm >= 360 ? R * 0.59 : kitMm ? R * 0.54 : R * 0.45;
+    rd = (std::min)(rd * g.discSize, R * 0.78);  // past that it is through the rim
     double thick = R * 0.085 + 0.5;
     // A wheel spacer (the game's Suspension part) pushes the wheel out of its blueprint spot: the brake and knuckle stay
     // on the hub, the spacer below grows to the wheel.
@@ -1174,17 +1251,51 @@ static void pose(Corner& k, V hub, double steer, int kitMm, const Geo& g) {
         V sd = sub(S, kn); double sl = len(sd), sw = R * 0.13 < 3 ? 3 : R * 0.13 > 20 ? 20 : R * 0.13;
         if (sl > 1) put(k.piece[P_SHAFT], cylBox, add(kn, mul(sd, 0.5)), fromZ(mul(sd, 1 / sl)), {sw, sw, sl});
     }
-    // The tyre the plugin draws, with the alignment in it: the wheel's own rotation (the game writes
-    // it every frame, so a camber written on the wheel itself is taken away again) plus the camber and
-    // the toe the Tuning page sets.
-    if (usable(k.piece[P_TIRE])) {
-        // (not rd(): there is a local of that name in this function)
-        double rr[3]; api->read(k.wheel.ptr + oRelRot, rr, sizeof rr);   // the game's own rotation: pitch, yaw, roll
-        double roll = (rr[2] - k.side * g.camber) * PI / 180;    // a negative camber leans the top in
-        double yaw = (rr[1] - k.side * g.toe) * PI / 180;         // a positive toe points the front in
-        Q qTyre = qmul(axisAngle(V{1, 0, 0}, roll), qmul(axisAngle(V{0, 0, 1}, yaw), axisAngle(V{0, 1, 0}, k.spin)));
-        place(k.piece[P_TIRE], add(hub, mul(in, k.cIn)), qTyre, k.lastScale);
+}
+
+// The tyre the plugin draws, with the alignment in it: the wheel's own place and rotation (the game
+// writes it every frame, so a camber written on the wheel itself is taken away again) plus the camber
+// and the toe the Tuning page sets. Its own function: pose() returns early on the mesh path, and the
+// tyre placed there never moved -- it sat inside the body while the game's wheels were hidden (12-16).
+static Q fromRotator(double pitch, double yaw, double roll) {  // FRotator::Quaternion, degrees
+    double d = PI / 360, sp = sin(pitch * d), cp = cos(pitch * d), sy = sin(yaw * d), cy = cos(yaw * d), sr = sin(roll * d), cr = cos(roll * d);
+    return {cr * sp * sy - sr * cp * cy, -cr * sp * cy - sr * cp * sy, cr * cp * sy - sr * sp * cy, cr * cp * cy + sr * sp * sy};
+}
+
+static void placeTyre(Corner& k, V hub, const Geo& g) {
+    if (!usable(k.piece[P_TIRE])) return;
+    // The game's wheel as one rotation. Never its pitch/yaw/roll one by one: past 90 deg of spin the
+    // same angle reads back as pitch 180-p with yaw and roll turned half round, and pulling them apart
+    // made a steered tyre snap about frame to frame (12-16, "fine straight, falls apart in a turn").
+    double rr[3]; api->read(k.wheel.ptr + oRelRot, rr, sizeof rr);   // pitch, yaw, roll
+    Q qw = fromRotator(rr[0], rr[1], rr[2]);
+    // The alignment goes on top, about the steered wheel's own axes, which the spin leaves alone:
+    // forward = axle x up (pointing ahead, whichever way the mesh is turned), up = Z.
+    V axle = rot(qw, V{0, 1, 0}), up{0, 0, 1}, f = cross(axle, up);
+    double fl = len(f);
+    if (fl < 1e-6) { place(k.piece[P_TIRE], hub, qw, k.lastScale); return; }
+    f = mul(f, 1 / fl);
+    if (f.x < 0) f = mul(f, -1);
+    double s = hub.y >= 0 ? 1 : -1;            // Y right: +1 the right side
+    double steer = atan2(f.y, f.x);            // the game's steer: < 0 turning left
+    // camber: negative puts the top in; caster: a steered wheel leans into the turn, both sides alike
+    double lean = (-s * g.camber - g.caster * sin(steer)) * PI / 180;
+    double toe = -s * g.toe * PI / 180;        // positive toe points the front in
+    Q qt = qmul(axisAngle(up, toe), qmul(axisAngle(f, lean), qw));
+    hub.z += tyreLift(k, lean);
+    place(k.piece[P_TIRE], hub, qt, k.lastScale);  // the same mesh as the wheel's, so the same origin: at the hub
+}
+
+static bool mathCheck() {  // the rotator and the lean, checked once at start
+    auto same = [](V a, V b) { return len(sub(a, b)) < 1e-6; };
+    if (!same(rot(fromRotator(0, 90, 0), V{1, 0, 0}), V{0, 1, 0})) return false;      // yaw 90 takes X to Y
+    if (!same(rot(fromRotator(90, 0, 0), V{1, 0, 0}), V{0, 0, 1})) return false;      // pitch 90 lifts X to Z
+    for (double p : {30.0, 75.0}) {  // the same angle written the other way round is the same rotation
+        V a = rot(fromRotator(p, 20, 0), V{0.3, 0.5, 0.7}), b = rot(fromRotator(180 - p, 200, 180), V{0.3, 0.5, 0.7});
+        if (!same(a, b)) return false;
     }
+    V top = rot(axisAngle(V{1, 0, 0}, 2 * PI / 180), V{0, 0, 1});  // right wheel, camber -2: lean +2 about forward
+    return top.y < 0;  // the top goes in (towards -Y, the middle of the car)
 }
 
 static V readV(uintptr_t at) { V v{}; rd(at, &v, sizeof v); return v; }
@@ -1212,29 +1323,52 @@ static void loadBoatWords() {
     }
 }
 
+static void setVis(uintptr_t comp, bool on) {  // SceneComponent.SetVisibility(bNewVisibility, bPropagateToChildren)
+    if (!comp || !fSetVisComp) return;
+    struct { uint8_t vis, children; } p = {(uint8_t)on, 0};
+    api->process_event(comp, fSetVisComp, &p);
+}
+
+static bool pageEditing(long long id);  // the Tuning page has unsaved changes for this car (defined with the page)
+static bool alignedFit(long long id) {  // a camber or a toe on any axle of this car
+    if (!kAlignment || !id) return false;
+    for (int a = 0; a < MAXAXLE; a++) { Geo g = geoOf(id, a); if (fabs(g.camber) > 0.01 || fabs(g.toe) > 0.01) return true; }
+    return false;
+}
+
+static bool pressedFit(long long id) {  // a tyre pressure on any axle: the plugin draws the tyre, sunk into the road
+    if (!kTireVisual || !id) return false;
+    for (int a = 0; a < MAXAXLE; a++) if (fitOf(id).v[a][F_PRESS] || fitOf(id).v[a][F_FORCE]) return true;
+    return false;
+}
 static void decorate(const Ref& veh) {
     Car car{veh, {}};
-    // The vehicle draws its wheels itself (MTVehicle.WheelVisualComponent), and the wheel components
-    // draw their own mesh too. The plugin draws the tyre instead, so the camber can be in it: the
-    // game's own drawing is hidden and the plugin's piece takes its place. The wheel's collision
-    // stays where it is.
-    if (kTireVisual && oWheelVis >= 0 && fSetVisComp) {
-        uintptr_t wv = get<uintptr_t>(veh.ptr + oWheelVis);
-        if (wv) {
-            uint8_t hide = 0;
-            api->process_event(wv, fSetVisComp, &hide);
-            car.wheelVisHidden = true;
-        }
-    }
+    if (oId >= 0) car.id = get<long long>(veh.ptr + oId);
     uintptr_t arr = get<uintptr_t>(veh.ptr + oWheels);
     int n = get<int>(veh.ptr + oWheels + 8);
-    if (n < 3 || n > 32 || isBoat(classOf(veh.ptr))) { cars.push_back(car); return; }  // a bike, or nothing yet: kept so it is not tried every frame
+    if (n < 3 || n > 4 * MAXAXLE || isBoat(classOf(veh.ptr))) { cars.push_back(car); return; }  // a bike, or nothing yet: kept so it is not tried every frame
+    // The vehicle draws its wheels itself (MTVehicle.WheelVisualComponent), and the wheel components
+    // draw their own mesh too. With a camber or toe set, the plugin draws the tyre instead, so the
+    // alignment can be in it: the game's own drawing is hidden and the plugin's piece takes its place.
+    // The wheel's collision stays where it is. Hidden only once every tyre is drawn (below).
+    if (car.id && !pageEditing(car.id)) {  // what the car carries, before it is asked whether it is aligned
+        Fit f{};
+        if (readCarFit(veh.ptr, f)) fits[car.id] = f;
+    }
+    car.tyresWanted = kTireVisual && (alignedFit(car.id) || pressedFit(car.id));
+    bool tyres = car.tyresWanted;
     uintptr_t clsIndex = get<int>(classOf(veh.ptr) + L().obj_index);
     std::vector<uintptr_t> wheels;
     for (int i = 0; i < n; i++) {
         uintptr_t w = get<uintptr_t>(arr + 8ull * i);
         if (w && usable(refOf(w))) wheels.push_back(w);
     }
+    // shortcut: no plugin tyres on dual wheels (the outer tyre gets no corner); give the outer wheel its own tyre if wanted
+    for (uintptr_t w : wheels)
+        for (uintptr_t o : wheels) {
+            V a = readV(w + oRelLoc), b = readV(o + oRelLoc);
+            if (o != w && fabs(b.x - a.x) < 15 && b.y * a.y > 0 && tyres) { tyres = false; MT_LOG("%s: dual wheels, the alignment is not drawn", objName(classOf(veh.ptr)).c_str()); }
+        }
     for (uintptr_t w : wheels) {
         V at = readV(w + oRelLoc);
         bool inner = true;  // of a dual pair, only the inner wheel gets a set
@@ -1262,15 +1396,13 @@ static void decorate(const Ref& veh) {
         // written on the wheel itself is taken away again -- there is no hook after the physics but
         // the renderer. So the plugin draws the tyre (the wheel's own mesh and material) and the
         // game's wheel is hidden; its collision stays.
-        if (kTireVisual) {
+        if (tyres) {
             uintptr_t wm = get<uintptr_t>(k.wheel.ptr + oStaticMesh);
             if (wm) {
                 k.piece[P_TIRE] = makePiece(veh.ptr, parent, wm, -1);   // the mesh keeps its own material
                 if (usable(k.piece[P_TIRE])) {
                     uint8_t shadow = 1;
                     api->process_event(k.piece[P_TIRE].ptr, fShadow, &shadow);
-                    uint8_t hide = 0;
-                    api->process_event(k.wheel.ptr, fSetVisComp, &hide);
                     k.tireDrawn = true;
                 }
             }
@@ -1284,6 +1416,7 @@ static void decorate(const Ref& veh) {
         k.piece[P_SHOCK] = suspMesh ? makePiece(veh.ptr, parent, tele ? coSpring.ptr : coSplit ? coBody.ptr : coil.ptr, M_GREY)
                                     : makePiece(veh.ptr, parent, k.prop ? shock.ptr : cylinder.ptr, k.prop ? -1 : M_BODY);
         if (suspMesh) setMat(k.piece[P_SHOCK], mats[M_YELLOW], 1);
+        k.steers = oSteer >= 0 && get<uint8_t>(w + oSteer);
         k.driven = (oDiffComp >= 0 && get<uintptr_t>(w + oDiffComp)) || (oShaftComp >= 0 && get<uintptr_t>(w + oShaftComp));
         bool split = suspMesh && kHub.ptr && kWeb.ptr && kMounts.ptr;
         k.piece[P_KNUCKLE] = makePiece(veh.ptr, parent, split ? kHub.ptr : suspMesh ? knuckle.ptr : cube.ptr, M_GREY);
@@ -1335,31 +1468,44 @@ static void decorate(const Ref& veh) {
         if (!known) xs.push_back(k.rest.x);
     }
     std::sort(xs.begin(), xs.end(), [](double a, double b) { return a > b; });
-    car.axles = (int)xs.size() < 8 ? (int)xs.size() : 8;
+    car.axles = (int)xs.size() < MAXAXLE ? (int)xs.size() : MAXAXLE;
     for (auto& k : car.corners) {
         k.axle = 0;
         for (int i = 0; i < car.axles; i++) if (fabs(xs[i] - k.rest.x) < 15) k.axle = i;
         if (k.driven) car.axleDriven[k.axle] = true;
+        if (k.steers) car.axleSteer[k.axle] = true;
     }
-    if (oId >= 0) car.id = get<long long>(veh.ptr + oId);
+    if (tyres) {  // every wheel has its tyre: only then hide the game's, or a wheel would go missing
+        bool all = !car.corners.empty();
+        for (auto& k : car.corners) all = all && k.tireDrawn;
+        if (all) {
+            // Only the wheels: MTVehicle.WheelVisualComponent is an ActorComponent, not a SceneComponent, and
+            // SetVisibility on it wrote past its end into other memory (the purple screens, to 2026-12-22).
+            for (auto& k : car.corners) setVis(k.wheel.ptr, false);
+        } else {
+            for (auto& k : car.corners) { if (usable(k.piece[P_TIRE])) api->process_event(k.piece[P_TIRE].ptr, fDestroy, &k.piece[P_TIRE].ptr); k.piece[P_TIRE] = {}; k.tireDrawn = false; }
+            MT_LOG("%s: a tyre could not be drawn, the alignment is not shown", objName(classOf(veh.ptr)).c_str());
+        }
+    }
     car.bornAt = GetTickCount();
-    MT_LOG("decorated %s: %d of %d wheels", objName(classOf(veh.ptr)).c_str(), (int)car.corners.size(), n);
+    MT_LOG("decorated %s: %d of %d wheels%s", objName(classOf(veh.ptr)).c_str(), (int)car.corners.size(), n, !car.corners.empty() && car.corners[0].tireDrawn ? ", tyres drawn with the alignment" : "");
     cars.push_back(std::move(car));
 }
 
 static void strip(Car& car) {
+    // the game's own wheels back first: a car left without its pieces must not be left without its wheels
+    for (auto& k : car.corners) if (k.tireDrawn && usable(k.wheel)) setVis(k.wheel.ptr, true);
     for (auto& k : car.corners)
         for (auto& p : k.piece)
             if (usable(p)) api->process_event(p.ptr, fDestroy, &p.ptr);
     car.corners.clear();
 }
 
-static V camera(uintptr_t context) {
+static bool camera(uintptr_t context, V& at) {  // false: no local camera, the world is loading or being torn down
     struct { uintptr_t context; int index; uintptr_t ret; } p = {context, 0, 0};
     api->process_event(gameplayCDO, fCamMgr, &p);
-    V at{};
     if (p.ret) api->process_event(p.ret, fCamLoc, &at);
-    return at;
+    return p.ret != 0;
 }
 
 static void evidence(Car& car) {
@@ -1378,7 +1524,7 @@ static void evidence(Car& car) {
         Geo gg = geoOf(car.id, k.axle);
         MT_LOG("  %s: %d/%d pieces drawn | axle %d | hub %.1f %.1f %.1f rest z %.1f -> up %.1f | steer %.1f deg | camber %.1f toe %.1f caster %.1f | R %.1f W %.1f | disc %.1f cm off the hub (world) | shock centre %.1f cm off | spacer %.1f cm",
                objName(k.wheel.ptr).c_str(), drawn, NPIECE, k.axle, hub.x, hub.y, hub.z, k.rest.z, hub.z - k.rest.z,
-               steerOf(k.wheel.ptr, -k.side * gg.camber, -k.side * gg.toe) * 180 / PI,
+               steerOf(k.wheel.ptr) * 180 / PI,
                gg.camber, gg.toe, gg.caster, k.R, k.W,
                len(sub(dWorld, wWorld)), len(sub(sWorld, wWorld)), k.spacer);
     }
@@ -1442,24 +1588,52 @@ static const Car* carOfId(long long id) {
     return nullptr;
 }
 static int axleTop() { const Car* c = carOfId(fp.id); return c && c->axles > 0 ? c->axles - 1 : 1; }
-static int fitValue(int i) { return i == F_AXLE ? fp.axle : fitOf(fp.id).v[fp.axle][i]; }
-static void fitShow(int i) {
-    wchar_t t[48];
+// Tyre pressure's spin box has Stock in the middle (12-22, the user: left softer, right harder). Saved, 0 is Stock (older
+// saves) and 1..41 are 50..150 %; on the spin box, 0..40 with Stock at 20.
+// MenuDry (12-22 purple hunt, the user: "it's from the UI menu"): the page moves and shows its values but touches nothing --
+// no refit, no save, no tyre or spring -- so a purple that still comes with it is the widgets themselves.
+static bool kMenuDry = false; static Fit dryFit; static long long dryId = -1;
+static Fit& menuFit(long long id) { if (!kMenuDry) return fitOf(id); if (dryId != id) { dryFit = fitOf(id); dryId = id; } return dryFit; }
+// The brake force and disc size are saved the same way.
+static bool midStock(int i) { return i == F_PRESS || i == F_FORCE || i == F_DISC; }
+static int spinTop(int i) { return midStock(i) ? FIT[i].top - 1 : FIT[i].top; }
+static int stockPos(int i) { return midStock(i) ? spinTop(i) / 2 : FIT[i].def; }
+static int posStored(int i, int pos) { return !midStock(i) ? pos : pos == stockPos(i) ? 0 : pos + 1; }
+static int fitPos(int a, int i) { int v = menuFit(fp.id).v[a][i]; return !midStock(i) ? v : v ? v - 1 : stockPos(i); }
+static int fitValue(int i) { return i == F_AXLE ? fp.axle : fitPos(fp.axle, i); }
+static double pressNominalBar(long long id, int axle);
+static void fitText(int a, int i, wchar_t (&t)[48]) {
     if (i == F_AXLE) {
         const Car* c = carOfId(fp.id);
-        bool driven = c && fp.axle < 8 && c->axleDriven[fp.axle];
-        swprintf_s(t, L"%d%s", fp.axle + 1, driven ? L" *" : L"");
+        bool driven = c && a < MAXAXLE && c->axleDriven[a];
+        swprintf_s(t, L"%d%s", a + 1, driven ? L" *" : L"");
     }
-    else if (i == F_HIDE) swprintf_s(t, L"%s", fitOf(fp.id).v[fp.axle][i] ? L"On" : L"Off");
-    else if (FIT[i].unit[0] == L'x') swprintf_s(t, L"x%.2f", fitNum(fitOf(fp.id), fp.axle, i));
-    else if (FIT[i].unit[0] == L'd') swprintf_s(t, L"%+.2f deg", fitNum(fitOf(fp.id), fp.axle, i));
-    else swprintf_s(t, L"%+.1f cm", fitNum(fitOf(fp.id), fp.axle, i));
-    uiText(fp.rows[i].value, t);
+    else if (i == F_HIDE) swprintf_s(t, L"%s", menuFit(fp.id).v[a][i] ? L"On" : L"Off");
+    else if (i == F_ACKER) { int v = menuFit(fp.id).v[a][i]; if (v) swprintf_s(t, L"%+.0f %%", fitNum(menuFit(fp.id), a, i)); else swprintf_s(t, L"Stock"); }
+    else if (i == F_PRESS) {
+        int v = menuFit(fp.id).v[a][i];
+        double bar = pressNominalBar(fp.id, a);
+        if (!v) swprintf_s(t, L"%.1f bar", bar);
+        else swprintf_s(t, L"%.1f bar", bar * fitNum(menuFit(fp.id), a, i) / 100);
+    }
+    else if (midStock(i)) { int v = menuFit(fp.id).v[a][i]; swprintf_s(t, L"%.0f %%", v ? floor(fitNum(menuFit(fp.id), a, i) + 0.5) : 100.0); }
+    else if (FIT[i].unit[0] == L'x') swprintf_s(t, L"x%.2f", fitNum(menuFit(fp.id), a, i));
+    else if (FIT[i].unit[0] == L'd') swprintf_s(t, L"%+.1f\u00B0", fitNum(menuFit(fp.id), a, i));
+    else swprintf_s(t, L"%+.1f cm", fitNum(menuFit(fp.id), a, i));
 }
+static void fitShow(int i) { wchar_t t[48]; fitText(fp.axle, i, t); uiText(fp.rows[i].value, t); }
 // Every row on the open page shows the current values. A row that was not made (the alignment rows while
 // kAlignment is off) has no spin box: writing to it crashed the game the moment Detailed suspension was
 // switched on (2026-11-18, the car's saved setup came back and refreshed every row).
+// Caster and Ackermann only mean something on a wheel that steers (12-20, the user: not on the back wheels).
+// A car not drawn yet (no axle info) shows them.
+static void fitRowsVisible() {
+    const Car* c = carOfId(fp.id);
+    bool steers = !c || oSteer < 0 || (fp.axle < MAXAXLE && c->axleSteer[fp.axle]);
+    for (int i : {F_CASTER, F_ACKER}) if (fp.rows[i].widget) uiShow(fp.rows[i].widget, steers);
+}
 static void fitRefresh() {
+    fitRowsVisible();
     for (int i = 0; i < NFIT; i++)
         if (fp.rows[i].spin) { spinSet(fp.rows[i].spin, toSpin(fitValue(i))); fitShow(i); }
 }
@@ -1489,7 +1663,7 @@ static void fitOpen(uintptr_t screen, uintptr_t box) {
     int order[NFIT], n = 0;
     order[n++] = F_HIDE;
     order[n++] = F_AXLE;
-    for (int i = 1; i < NFIT; i++) {
+    for (int i = 1; i < NFIT; i++) {  // the alignment rows last (12-18, the user: at the bottom, not the top)
         if (i == F_HIDE) continue;
         // the alignment rows are not made while the alignment is off: a control that does nothing
         // is worse than no control
@@ -1503,7 +1677,7 @@ static void fitOpen(uintptr_t screen, uintptr_t box) {
         if (!spin) { MT_LOG("could not create the Brakes & Suspension rows"); return; }
         fp.rows[i] = {w, spin, get<uintptr_t>(spin + oSpinText)};
         uiText(get<uintptr_t>(w + oRowName), FIT[i].label);
-        spinRange(spin, 1, toSpin(i == F_AXLE ? axleTop() : FIT[i].top), 0.01f, true);
+        spinRange(spin, 1, toSpin(i == F_AXLE ? axleTop() : spinTop(i)), 0.01f, true);
         spinSet(spin, toSpin(fitValue(i)));
         fitShow(i);
     }
@@ -1514,6 +1688,7 @@ static void fitOpen(uintptr_t screen, uintptr_t box) {
     fp.copyHeld = fp.pasteHeld = false;
     fp.btnFrames = 60;
     fp.open = true;
+    fitRowsVisible();
 }
 static void fitClose() {
     for (uintptr_t b : {fp.copyBtn, fp.pasteBtn}) if (b) api->process_event(b, fRemove, nullptr);
@@ -1524,6 +1699,7 @@ static void fitClose() {
     memset(fp.rows, 0, sizeof fp.rows);
     fp.open = false;
 }
+static bool pageEditing(long long id) { return fp.dirty && fp.id == id; }
 static void saveFit() {
     saveFitIni(fp.id);
     if (fp.id <= 0 || !fp.veh || oId < 0 || get<long long>(fp.veh + oId) != fp.id) return;
@@ -1534,6 +1710,134 @@ static void saveFit() {
 static void refit(long long id) {
     for (auto& c : cars)
         if (c.id == id) for (auto& k : c.corners) { k.lastLoc.x = 1e9; k.damperZ = 0; k.linkRun[0] = k.linkRun[1] = k.shaftRun = 0; k.haveSway = false; k.dropRun = 0; }
+}
+// ---- our own panel (12-22, the user: "design the UI from the ground up"), opened by the same menu button ----
+// [SuspensionTuning] Panel=0 (or no panel in the pak): the rows in the game's own menu.
+static qx::Panel pn;
+static const struct { const wchar_t* tab; struct { int i; const wchar_t* label; } row[4]; } PANEL[] = {
+    {L"Alignment", {{F_CAMBER, L"Camber"}, {F_TOE, L"Toe"}, {F_CASTER, L"Caster"}, {F_ACKER, L"Ackermann"}}},
+    {L"Tyres", {{F_PRESS, L"Pressure"}, {F_SPACER, L"Spacer length"}, {F_SPSIZE, L"Spacer size"}}},
+    {L"Brakes", {{F_FORCE, L"Force"}, {F_DISC, L"Disc size"}, {F_BRAKE, L"Position"}}},
+    {L"Mounts", {{F_UPIN, L"Upper inboard"}, {F_UPUP, L"Upper height"}, {F_LOWIN, L"Lower inboard"}, {F_LOWUP, L"Lower height"}}},
+    {L"Coilover", {{F_TOPIN, L"Top inboard"}, {F_TOPUP, L"Top height"}, {F_TOPFWD, L"Top forward"}, {F_SIZE, L"Size"}}},
+    {L"Arms", {{F_ARMIN, L"Pivot inboard"}, {F_ARMUP, L"Pivot height"}, {F_ARMSPREAD, L"Mount spacing"}, {F_CVOFF, L"Shaft joint"}}}};
+static double pressRatio(int v);
+// what the parts drawing lights up for a setting, and the side it shows from
+static qx::Lit litOf(int i) {
+    return i == F_UPIN || i == F_UPUP ? qx::L_UPPER : i == F_LOWIN || i == F_LOWUP ? qx::L_LOWER : i == F_TOPIN || i == F_TOPUP || i == F_TOPFWD ? qx::L_TOP : i == F_SIZE ? qx::L_SIZE
+         : i == F_ARMIN || i == F_ARMUP ? qx::L_PIVOT : i == F_ARMSPREAD ? qx::L_SPREAD : i == F_CVOFF ? qx::L_JOINT : qx::L_NONE;
+}
+static int viewOf(int i) {
+    return i == F_TOE ? qx::TOP : i == F_CASTER ? qx::SIDE : i == F_TOPFWD || i == F_ARMSPREAD ? qx::PARTSTOP : litOf(i) != qx::L_NONE ? qx::PARTS : qx::FRONT;
+}
+static int panelLast;  // the setting last moved
+static void panelParts(int a) {
+    if (pn.view != qx::PARTS && pn.view != qx::PARTSTOP) return;
+    qx::Setup s, d;
+    const Car* c = carOfId(fp.id);
+    if (c) for (auto& k : c->corners) if (k.axle == a) { s.R = k.R; s.W = k.W; s.cIn = k.cIn; s.eIn = k.eIn; s.driven = k.driven; break; }
+    if (!(s.R > 1)) s.R = 33;
+    s.inset = kInset; d = s;
+    Fit stock; for (auto& v : stock.v) for (int i = 0; i < NFIT; i++) v[i] = FIT[i].def;
+    auto fill = [&](qx::Setup& q, const Fit& f) {
+        q.disc = f.v[a][F_DISC] ? fitNum(f, a, F_DISC) / 100 : 1; q.brake = fitNum(f, a, F_BRAKE);
+        q.upIn = fitNum(f, a, F_UPIN); q.upUp = fitNum(f, a, F_UPUP); q.lowIn = fitNum(f, a, F_LOWIN); q.lowUp = fitNum(f, a, F_LOWUP);
+        q.topIn = fitNum(f, a, F_TOPIN); q.topUp = fitNum(f, a, F_TOPUP); q.topFwd = fitNum(f, a, F_TOPFWD); q.size = fitNum(f, a, F_SIZE);
+        q.armIn = fitNum(f, a, F_ARMIN); q.armUp = fitNum(f, a, F_ARMUP); q.spread = fitNum(f, a, F_ARMSPREAD); q.cvOff = fitNum(f, a, F_CVOFF);
+    };
+    fill(s, menuFit(fp.id)); fill(d, stock);
+    pn.card[a].parts(s, d, pn.view == qx::PARTSTOP, litOf(panelLast));
+}
+static void panelShow(int a) {
+    if (a >= (int)pn.card.size()) return;
+    qx::Card& c = pn.card[a];
+    for (auto& r : c.row) { wchar_t t[48]; fitText(a, r.id, t); r.say(t); }
+    const Fit& f = menuFit(fp.id);
+    // a stock tyre just into the road line, half the pressure 14 px down: far more than its real 1.5 cm, which would be 3 px
+    double soft = 1 / pressRatio(f.v[a][F_PRESS]) - 1;
+    c.pose(fitNum(f, a, F_CAMBER), fitNum(f, a, F_TOE), fitNum(f, a, F_CASTER), 4 + soft * (soft > 0 ? 10 : 6));
+    panelParts(a);
+}
+static void panelRefresh() {  // the values changed under the open panel: or its bars would read as the player moving them
+    for (int a = 0; a < (int)pn.card.size(); a++) {
+        for (auto& r : pn.card[a].row) r.set(fitPos(a, r.id));
+        qx::show(pn.card[a].paste.b, haveClip);
+        panelShow(a);
+    }
+    qx::text(pn.toggleText, menuFit(fp.id).v[0][F_HIDE] ? L"Detailed suspension: On" : L"Detailed suspension: Off");
+}
+static bool panelTab(int t) {
+    pn.pick(t);
+    panelLast = PANEL[t].row[0].i;
+    pn.look(t < 3 ? qx::FRONT : qx::PARTS);  // Mounts, Coilover, Arms: the parts themselves
+    const Car* c = carOfId(fp.id);
+    for (int a = 0; a < (int)pn.card.size(); a++)
+        for (auto& r : PANEL[t].row) {
+            if (!r.label) break;
+            if ((r.i == F_CASTER || r.i == F_ACKER) && c && oSteer >= 0 && !c->axleSteer[a]) continue;  // only on a wheel that steers
+            if (!pn.addRow(pn.card[a], r.i, r.label, spinTop(r.i), fitPos(a, r.i))) return false;
+        }
+    panelRefresh();
+    return true;
+}
+static void panelClose() { if (pn.w) pn.close(usable(fp.screen)); }
+static bool panelOpen(uintptr_t screen, uintptr_t box, uintptr_t vehicle) {
+    const wchar_t *ini = L"suspension_tuning.ini", *sec = L"SuspensionTuning";
+    if (!iniInt(ini, sec, L"Panel", 1) || !kAlignment || !qx::load(loadAsset)) return false;
+    if (!pn.open(screen, BUTTON, qx::carName(vehicle).c_str(), qx::Panel::where(ini, sec))) return false;
+    const Car* c = carOfId(fp.id);
+    bool ok = true;
+    for (int a = 0; a <= axleTop() && ok; a++) ok = pn.addCard((L"Axle " + std::to_wstring(a + 1)).c_str(), c && c->axleDriven[a] ? L"Driven" : L"") != nullptr;
+    for (auto& t : PANEL) pn.addTab(t.tab);
+    qx::show(pn.toggle.b, true); qx::show(pn.resetAll.b, pn.confirm && pn.yes.b && pn.no.b);
+    if (!ok || !panelTab(0)) { pn.close(); MT_LOG("panel: a card could not be made -- the menu rows are used"); return false; }
+    pn.hideMenu(box);
+    pn.put();
+    MT_LOG("panel: open, %d axles, menu %s", (int)pn.card.size(), pn.menu != box ? "hidden" : "panel not found");
+    return true;
+}
+static void panelTick(long long id, DWORD now) {
+    if (!pn.tick()) { panelClose(); MT_LOG("panel: closed"); return; }
+    pn.remember(L"suspension_tuning.ini", L"SuspensionTuning");
+    for (int t = 0; t < pn.tabs; t++)
+        if (pn.tab[t].up() && t != pn.at) { if (!panelTab(t)) panelClose(); return; }
+    auto touched = [&] { if (!kMenuDry) { fp.dirty = now; refit(id); } };
+    Fit& f = menuFit(id);
+    if (pn.toggle.up()) {
+        int on = !f.v[0][F_HIDE];
+        for (auto& v : f.v) v[F_HIDE] = on;
+        panelRefresh(); touched();
+    }
+    if (pn.sure()) {  // every axle and every setting, detailed suspension too (12-22, the user: "everything back as normal")
+        for (auto& v : f.v) for (int i = 1; i < NFIT; i++) v[i] = FIT[i].def;
+        pn.look(pn.at < 3 ? qx::FRONT : qx::PARTS); panelRefresh(); touched();
+        MT_LOG("panel: every axle back to stock");
+        return;
+    }
+    for (int a = 0; a < (int)pn.card.size(); a++) {
+        if (!pn.inView(a)) continue;
+        if (pn.card[a].copy.up()) { memcpy(clip, f.v[a], sizeof clip); haveClip = true; panelRefresh(); }
+        if (pn.card[a].paste.up() && haveClip) {
+            int hide = f.v[a][F_HIDE], acker = f.v[a][F_ACKER];  // these two are the whole car's
+            memcpy(f.v[a] + 1, clip + 1, sizeof(int) * (NFIT - 1));
+            f.v[a][F_HIDE] = hide; f.v[a][F_ACKER] = acker;
+            panelRefresh(); touched();
+        }
+        for (auto& row : pn.card[a].row) {
+            int i = row.id;
+            row.buttons(now, stockPos(i));
+            int v = row.pos();
+            if (v == fitPos(a, i)) continue;
+            f.v[a][i] = posStored(i, v);
+            if (i == F_ACKER) { for (auto& x : f.v) x[i] = v; panelRefresh(); }  // car-wide
+            int see = viewOf(i);  // the side the change shows from
+            bool turned = i != F_ACKER && (see != pn.view || litOf(i) != litOf(panelLast));
+            panelLast = i;
+            if (turned) { pn.look(see); for (int b = 0; b < (int)pn.card.size(); b++) panelShow(b); }
+            else panelShow(a);
+            touched();
+        }
+    }
 }
 static void tickFit(DWORD now) {
     {
@@ -1548,14 +1852,15 @@ static void tickFit(DWORD now) {
         if (!cSetting) cButton = 0;
         if (!cButton) return;
     }
-    if (fp.dirty && now - fp.dirty > 800) { saveFit(); fp.dirty = 0; }
+    if (fp.dirty && now - fp.dirty > 3000) { saveFit(); fp.dirty = 0; }  // each send makes the game re-apply the car (a hitch): only once the changes stop
     screens.erase(std::remove_if(screens.begin(), screens.end(), [](const Ref& r) { return !usable(r); }), screens.end());
     uintptr_t screen = 0, box = 0;
     for (auto& r : screens) {
         uintptr_t b = get<uintptr_t>(r.ptr + oBox);
         if (b && uiFlag(r.ptr, fIsVisible)) { screen = r.ptr; box = b; break; }
     }
-    if (!screen) { if (fp.open && usable(fp.screen)) fitClose(); fp.open = false; return; }
+    if (pn.w && screen != fp.screen.ptr) panelClose();
+    if (!screen) { if (fp.dirty) { saveFit(); fp.dirty = 0; } if (fp.open && usable(fp.screen)) fitClose(); fp.open = false; return; }
     uintptr_t vehicle = get<uintptr_t>(screen + oScreenVeh);
     long long id = vehicle && oId >= 0 ? get<long long>(vehicle + oId) : 0;
     if (id <= 0) return;
@@ -1569,6 +1874,11 @@ static void tickFit(DWORD now) {
         if (fp.dirty) { saveFit(); fp.dirty = 0; }
         if (fp.open && usable(fp.screen)) fitClose();
         fp.screen = refOf(screen); fp.button = 0; fp.open = false; fp.hidden.clear();
+    }
+    if (pn.w) {
+        if (fp.id != id) { if (fp.dirty) { saveFit(); fp.dirty = 0; } panelClose(); return; }  // another car on the same screen
+        panelTick(id, now);
+        return;
     }
     if (fp.open) {
         if (uiIndex(box, fp.rows[0].widget) < 0) { fp.open = false; fp.button = 0; fp.hidden.clear(); memset(fp.rows, 0, sizeof fp.rows); return; }
@@ -1600,7 +1910,7 @@ static void tickFit(DWORD now) {
         for (int i = 0; i < NFIT; i++) {
             if (!fp.rows[i].spin) continue;  // a row that was not made reads as 0, which was saved as the setting's minimum
             int v = fromSpin(get<float>(fp.rows[i].spin + oSpinValue));
-            int top = i == F_AXLE ? axleTop() : FIT[i].top;
+            int top = i == F_AXLE ? axleTop() : spinTop(i);
             v = v < 0 ? 0 : v > top ? top : v;
             if (v == fitValue(i)) { fitShow(i); continue; }  // held at the end of its range the spin box writes its own number
             if (i == F_AXLE) {
@@ -1608,10 +1918,11 @@ static void tickFit(DWORD now) {
                 fitRefresh();
                 return;
             }
-            fitOf(id).v[fp.axle][i] = v;
-            if (i == F_HIDE) for (int a = 0; a < MAXAXLE; a++) fitOf(id).v[a][i] = v;  // a car-wide switch
+            menuFit(id).v[fp.axle][i] = posStored(i, v);
+            if (i == F_HIDE || i == F_ACKER) for (int a = 0; a < MAXAXLE; a++) menuFit(id).v[a][i] = v;  // car-wide
+            if (kMenuDry) { fitShow(i); continue; }
             fp.dirty = now;
-            if (loggingOn()) MT_LOG("fit axle %d %ls = %d (%.1f)", fp.axle + 1, FIT[i].key, v, fitNum(fitOf(id), fp.axle, i));
+            if (kDebug) MT_LOG("fit axle %d %ls = %d (%.1f)", fp.axle + 1, FIT[i].key, menuFit(id).v[fp.axle][i], fitNum(menuFit(id), fp.axle, i));
             fitShow(i);
             refit(id);
         }
@@ -1624,7 +1935,7 @@ static void tickFit(DWORD now) {
         }
         bool down = uiFlag(fp.inner, fPressed), up = fp.held && !down;
         fp.held = down;
-        if (up) { fp.id = id; if (fp.axle > axleTop()) fp.axle = 0; fitOpen(screen, box); }
+        if (up) { fp.id = id; if (fp.axle > axleTop()) fp.axle = 0; if (!panelOpen(screen, box, vehicle)) fitOpen(screen, box); }
         return;
     }
     struct { int index; uintptr_t ret; } first = {0, 0};
@@ -1668,15 +1979,534 @@ static bool mine(uintptr_t v) {
 }
 // The car's "Detailed suspension" switch, opt-in: on only for the player's own car that has it switched on.
 static bool detailOff(uintptr_t v) {
-    if (!mine(v) || isBoatVehicle(v)) return true;  // never on a boat (the user, 2026-11-13)
+    if (isBoatVehicle(v)) return true;  // never on a boat (the user, 2026-11-13)
     long long id = oId >= 0 ? get<long long>(v + oId) : 0;
+    if (!mine(v)) {  // another player's car: drawn as its owner set it up, from the words it carries (12-18, Tommy saw none)
+        Fit f{};
+        if (!readCarFit(v, f) || f.v[0][F_HIDE] == 0) return true;
+        if (id > 0) fits[id] = f;  // drawn from its first frame with the owner's numbers, not the defaults
+        return false;
+    }
     if (fp.dirty && fp.id == id) return fitOf(id).v[0][F_HIDE] == 0;  // being changed on the Tuning page right now
     Fit f{};
     if (readCarFit(v, f)) return f.v[0][F_HIDE] == 0;
     return !(id > 0 && tunedHere(id) && fitOf(id).v[0][F_HIDE] != 0);
 }
 
+// The drawn tyre wears the wheel's own materials -- the very objects the game keeps dirty -- so the dirt shows as on
+// the game's wheel, with nothing copied. Checked every 2 s per wheel; set only when one changed.
+static void syncTyreMats(Corner& k, DWORD now) {
+    if (!usable(k.piece[P_TIRE]) || !usable(k.wheel)) return;
+    // A wheel changed in the garage swaps the wheel's mesh: the drawn tyre follows it, re-measured (12-16, the user:
+    // "changing wheels does nothing in menu, car needs to be respawned").
+    uintptr_t wm = get<uintptr_t>(k.wheel.ptr + oStaticMesh);
+    if (wm && wm != get<uintptr_t>(k.piece[P_TIRE].ptr + oStaticMesh)) {
+        unsigned char m[0x10] = {0};
+        memcpy(m, &wm, 8);
+        api->process_event(k.piece[P_TIRE].ptr, fSetMesh, m);
+        measure(k, k.lastScale);
+        memset(k.tyreMat, 0, sizeof k.tyreMat);
+        k.tyreMatAt = 0;
+        MT_LOG("tyre: the wheel's mesh changed, the drawn tyre follows (R %.1f W %.1f)", k.R, k.W);
+    }
+    if (k.tyreMatAt && (int)(now - k.tyreMatAt) < 2000) return;
+    k.tyreMatAt = now | 1;
+    static uintptr_t fGetM = api->find_object("Function", "GetMaterial", "PrimitiveComponent");
+    if (!fGetM) return;
+    for (int slot = 0; slot < 6; slot++) {
+        struct { int index; uintptr_t ret; } q = {slot, 0};
+        api->process_event(k.wheel.ptr, fGetM, &q);
+        if (!q.ret || q.ret == k.tyreMat[slot]) continue;
+        k.tyreMat[slot] = q.ret;
+        setMat(k.piece[P_TIRE], refOf(q.ret), slot);
+    }
+}
+
+// ---- Camber in the physics (2026-12-16, the user: "time to change it in terms of physics as well") ----
+// The game's tyre is a brush model: the contact patch in bristles, and one term of the sideways deflection is
+// bristle / k * mh.tireCamberThrustMultiplier * camber angle. The angle is the wheel's real lean, worked out each frame
+// from its geometry (sign * acos(...), radians), and the multiplier is registered at 0 -- off in vanilla. So the tyre
+// model, with the tyre's own patch, width, size and load, already knows what a camber does: the plugin adds the tuned
+// camber to that angle where the game stores it, and switches the multiplier on. Per wheel: a small table
+// {physics block, radians}, filled every tick; a stub at the store looks the block (rdi there) up and adds it.
+// Signatures (unique on 0.7.21): the store, the wheel array's place in the vehicle and its block size.
+struct CamEntry { uintptr_t sim; float rad, pad; };
+static const int CAM_MAX = 63;
+static CamEntry* camTable;  // CAM_MAX entries + a zero one, in the stub's page
+static int oSimArr = -1, simSize = 0;
+static bool kCamPhys = true; static double kCamGain = 1, kCamThrust = 0.5;
+static double camThrustSet = -1;
+
+static void camberPatch() {
+    if (!iniInt(L"suspension_tuning.ini", L"SuspensionTuning", L"CamberPatch", 1)) { MT_LOG("camber physics: CamberPatch=0, the code is left alone"); return; }
+    auto st = find_sig("48 8D 95 ?? ?? ?? ?? F2 0F 5A C0 F3 0F 11 85 ?? ?? ?? ?? F3 0F 10 45");
+    auto wa = find_sig("48 69 F8 F0 04 00 00 F3 44 0F 11 AD ?? ?? ?? ?? 48 03 BE ?? ?? ?? ??");
+    auto sb = find_sig("48 8D B0 ?? ?? ?? ?? 49 8B 45 00");
+    if (st.size() != 1 || wa.size() != 1 || sb.size() != 1) {
+        MT_LOG("camber physics: not on this build (%d/%d/%d matches) -- the camber stays visual", (int)st.size(), (int)wa.size(), (int)sb.size());
+        return;
+    }
+    simSize = get<int>(wa[0] + 3);
+    oSimArr = get<int>(sb[0] + 3) + get<int>(wa[0] + 19);
+    uintptr_t at = st[0] + 11, back = at + 8;
+    int disp = get<int>(at + 4);
+    uint8_t* stub = nullptr;
+    for (uintptr_t q = (at & ~(uintptr_t)0xFFFF) - 0x10000; at - q < 0x70000000 && !stub; q -= 0x10000)
+        stub = (uint8_t*)VirtualAlloc((void*)q, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!stub) { MT_LOG("camber physics: no memory by the exe -- the camber stays visual"); return; }
+    camTable = (CamEntry*)(stub + 0x100);
+    memset(camTable, 0, sizeof(CamEntry) * (CAM_MAX + 1));
+    uint8_t code[47] = {
+        0x50,                                       // push rax
+        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,         // mov rax, camTable
+        0x48, 0x83, 0x38, 0x00,                     // L: cmp qword [rax],0
+        0x74, 0x10,                                 //    je done
+        0x48, 0x39, 0x38,                           //    cmp [rax],rdi      (rdi: this wheel's physics block)
+        0x74, 0x06,                                 //    je hit
+        0x48, 0x83, 0xC0, 0x10,                     //    add rax,16
+        0xEB, 0xEF,                                 //    jmp L
+        0xF3, 0x0F, 0x58, 0x40, 0x08,               // hit: addss xmm0,[rax+8]
+        0x58,                                       // done: pop rax
+        0xF3, 0x0F, 0x11, 0x85, 0, 0, 0, 0,         // movss [rbp+disp],xmm0   (the original)
+        0xE9, 0, 0, 0, 0};                          // jmp back
+    uintptr_t tbl = (uintptr_t)camTable;
+    memcpy(code + 3, &tbl, 8);
+    memcpy(code + 38, &disp, 4);
+    int rel = (int)(back - ((uintptr_t)stub + 47));
+    memcpy(code + 43, &rel, 4);
+    memcpy(stub, code, sizeof code);
+    uint8_t jmp[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
+    int r2 = (int)((uintptr_t)stub - (at + 5));
+    memcpy(jmp + 1, &r2, 4);
+    if (!api->patch_bytes(at, jmp, sizeof jmp)) { MT_LOG("camber physics: patch refused -- the camber stays visual"); camTable = nullptr; return; }
+    MT_LOG("camber physics: on (wheel blocks at vehicle+0x%x, 0x%x each)", oSimArr, simSize);
+
+    // The purple (12-18, found in the game's per-bristle tyre code, exe 5aa9860 on the 12-15 build): with the multiplier
+    // on, each bristle's sideways deflection gets  -camber * p[i] / load * multiplier  added every tick, and the only
+    // guard is load > 1e-8. When a tyre goes light, p[i] is still the last tick's pressure, p/load runs to millions, the
+    // deflection (kept from tick to tick) explodes into NaN, and the menu and HUD blur spread the NaN pixels as purple.
+    // A bristle carries at most the whole load: p/load is clamped to 0..1 (NaN to 0). Vanilla never runs this (the
+    // multiplier is 0 there), so nothing of the game's own changes.
+    auto br = find_sig("F3 42 0F 10 0C BB 48 8B 9C 24 ?? ?? ?? ?? F3 41 0F 5E C8 F3 41 0F 59 C9 F3 0F 59 C1");
+    if (br.size() != 1) { MT_LOG("camber physics: bristle site not found (%d) -- UNGUARDED, the multiplier stays off", (int)br.size()); camTable = nullptr; return; }
+    uintptr_t site = br[0] + 14, ret = site + 10;  // divss xmm1,xmm8 ; mulss xmm1,xmm9
+    uint8_t* s2 = stub + 0x600;
+    float one = 1.0f; memcpy(stub + 0x6F0, &one, 4);
+    uint8_t c2[] = {
+        0xF3, 0x41, 0x0F, 0x5E, 0xC8,              // divss xmm1,xmm8      p / load (the original)
+        0xF3, 0x0F, 0x5F, 0xCA,                    // maxss xmm1,xmm2      xmm2 is 0 here: NaN and negatives to 0
+        0xF3, 0x0F, 0x5D, 0x0D, 0, 0, 0, 0,        // minss xmm1,[one]     at most the whole load
+        0xF3, 0x41, 0x0F, 0x59, 0xC9,              // mulss xmm1,xmm9      * multiplier (the original)
+        0xE9, 0, 0, 0, 0};                         // jmp back
+    int rOne = (int)((uintptr_t)(stub + 0x6F0) - ((uintptr_t)s2 + 17));
+    memcpy(c2 + 13, &rOne, 4);
+    int rBack = (int)(ret - ((uintptr_t)s2 + sizeof c2));
+    memcpy(c2 + 23, &rBack, 4);
+    memcpy(s2, c2, sizeof c2);
+    uint8_t j2[10] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90};
+    int rTo = (int)((uintptr_t)s2 - (site + 5));
+    memcpy(j2 + 1, &rTo, 4);
+    if (!api->patch_bytes(site, j2, sizeof j2)) { MT_LOG("camber physics: bristle guard refused -- the multiplier stays off"); camTable = nullptr; return; }
+    MT_LOG("camber physics: bristle load share guarded (0..1)");
+}
+
+// The game's physics block of this wheel: the one of the vehicle's blocks that holds the wheel component's pointer.
+static uintptr_t simOf(uintptr_t veh, uintptr_t wheel) {
+    uintptr_t arr = get<uintptr_t>(veh + oSimArr);
+    int n = get<int>(veh + oSimArr + 8);
+    if (!arr || n < 1 || n > 4 * MAXAXLE || simSize < 0x40 || simSize > 0x2000) { static int told; if (told++ < 4) MT_LOG("camber physics: wheel blocks %p x %d -- not usable", (void*)arr, n); return 0; }
+    for (int i = 0; i < n; i++)
+        for (int o = 0; o < simSize; o += 8)
+            if (get<uintptr_t>(arr + (uintptr_t)i * simSize + o) == wheel) return arr + (uintptr_t)i * simSize;
+    // the 12-16 dump: a block's first pointer is inside its wheel component (wheel+0x668) -- the nearest above the wheel,
+    // since a car's wheel components can sit next to each other
+    uintptr_t best = 0, gap = 0x2000;
+    for (int i = 0; i < n; i++) {
+        uintptr_t p = get<uintptr_t>(arr + (uintptr_t)i * simSize);
+        if (p > wheel && p - wheel < gap) { gap = p - wheel; best = arr + (uintptr_t)i * simSize; }
+    }
+    if (best) return best;
+    // no pointer to the wheel in them (12-16: none on the Cora): the same place in the vehicle's Wheels list, when the
+    // counts agree. shortcut: assumes the game builds its blocks in Wheels order; check the log's dump if a car pulls
+    uintptr_t wl = get<uintptr_t>(veh + oWheels); int wn = get<int>(veh + oWheels + 8);
+    static int dumped;
+    if (dumped++ < 1) {
+        std::string d;
+        for (int o = 0; o < 0x80; o += 8) { char b[24]; sprintf_s(b, " %llx", (unsigned long long)get<uintptr_t>(arr + o)); d += b; }
+        MT_LOG("camber physics: %d blocks, %d wheels; block 0 starts:%s | wheel 0 %p", n, wn, d.c_str(), (void*)(wl ? get<uintptr_t>(wl) : 0));
+    }
+    if (wl && wn == n)
+        for (int i = 0; i < wn; i++)
+            if (get<uintptr_t>(wl + 8ull * i) == wheel) return arr + (uintptr_t)i * simSize;
+    return 0;
+}
+
+static void setThrust(uintptr_t ctx, double v) {  // mh.tireCamberThrustMultiplier, only when it changes
+    static uintptr_t fExec = api->find_object("Function", "ExecuteConsoleCommand", "KismetSystemLibrary");
+    if (!fExec || !systemCDO || camThrustSet == v) return;
+    int oCtx = off(fExec, "WorldContextObject"), oCmd = off(fExec, "Command");
+    if (oCtx < 0 || oCmd < 0) return;
+    wchar_t c[96]; swprintf_s(c, L"mh.tireCamberThrustMultiplier %g", v);
+    alignas(16) unsigned char a[0x40] = {0};
+    FStr fs = str(c);
+    memcpy(a + oCtx, &ctx, 8); memcpy(a + oCmd, &fs, sizeof fs);
+    api->process_event(systemCDO, fExec, a);
+    camThrustSet = v;
+    MT_LOG("camber physics: %ls", c);
+}
+
+static void camberTick(DWORD now) {
+    if (!camTable) return;
+    static DWORD iniAt;
+    if ((int)(now - iniAt) >= 0) {  // read live: the values can be tried without a restart
+        iniAt = now + 2000;
+        kCamPhys = iniInt(L"suspension_tuning.ini", L"SuspensionTuning", L"CamberPhysics", 1) != 0;
+        kCamGain = iniNum(L"suspension_tuning.ini", L"SuspensionTuning", L"CamberGain", 1.0);
+        kCamThrust = iniNum(L"suspension_tuning.ini", L"SuspensionTuning", L"CamberThrust", 0.5);
+    }
+    int n = 0;
+    // The multiplier is the game's own camber term for every tyre, and it is unstable slowly: it divides by a value
+    // that goes to 0 with the tyre (12-16: #t4 shook a standing car; at 1 the car went NaN -- screen shaking, grey,
+    // purple). So it is on only while a tuned car is moving (> 25 km/h, off again below 15), else 0.
+    bool fast = false; uintptr_t ctx = 0;
+    for (auto& c : cars) if (kCamPhys && c.tyresWanted && usable(c.veh) && alignedFit(c.id)) { ctx = c.veh.ptr; if (c.kmh > (camThrustSet > 0 ? 15 : 25)) fast = true; }
+    // Held 3 s after a switch: the speed read jitters and it flipped the multiplier several times a second (12-17 log).
+    static DWORD heldTo;
+    double want = ctx && fast ? kCamThrust : 0;
+    if (ctx && want != camThrustSet && (int)(now - heldTo) >= 0) { setThrust(ctx, want); heldTo = now + 3000; }
+    // no tuned car left: off. (Was a bare else since the hold (05b0488): it switched the multiplier off the very next
+    // tick, so it was on for one frame every 3 s while driving -- the on/off pairs in every log since 12-17.)
+    else if (!ctx && camThrustSet > 0 && !cars.empty() && usable(cars[0].veh)) setThrust(cars[0].veh.ptr, 0);
+    for (auto& c : cars) {
+        if (!kCamPhys || !c.tyresWanted || !usable(c.veh) || !alignedFit(c.id)) continue;
+        V at{}; api->process_event(c.veh.ptr, fLoc, &at);
+        if (c.lastPosAt && now != c.lastPosAt) {
+            double kmh = len(sub(at, c.lastPos)) / ((now - c.lastPosAt) / 1000.0) * 0.036;
+            c.kmh = c.kmh * 0.8 + kmh * 0.2;
+        }
+        c.lastPos = at; c.lastPosAt = now;
+        // fades in from 25 to 40 km/h, above where the multiplier comes on: a slow tyre pushed sideways rocks the car
+        double fade = c.kmh < 25 ? 0 : c.kmh > 40 ? 1 : (c.kmh - 25) / 15;
+        for (auto& k : c.corners) {
+            if (!usable(k.wheel) || n >= CAM_MAX) continue;
+            if (!k.sim && (!k.simAt || (int)(now - k.simAt) >= 2000)) {
+                k.simAt = now | 1; k.sim = simOf(c.veh.ptr, k.wheel.ptr);
+                if (!k.sim && !k.simTried) MT_LOG("camber physics: %s has no physics block yet, looking again every 2 s", objName(k.wheel.ptr).c_str());
+                k.simTried = true;
+            }
+            if (!k.sim) continue;
+            Geo g = geoOf(c.id, k.axle);
+            // the game's angle is a roll about the car's forward axis, the same sense on both sides (axle axis (0,1) in its
+            // code), so the tuned camber (negative = top in) is mirrored; the same sign on both pulled the car to the left (12-22)
+            double deg = k.side * g.camber;
+            deg = deg > 10 ? 10 : deg < -10 ? -10 : deg;  // a tyre's camber thrust stops growing by ~10 deg; a -29 deg stance would only shake the physics
+            camTable[n].rad = (float)(deg * PI / 180 * kCamGain * fade);
+            camTable[n].sim = k.sim;
+            n++;
+        }
+    }
+    camTable[n].sim = 0;  // the end
+    for (int i = n + 1; i <= CAM_MAX && camTable[i].sim; i++) camTable[i].sim = 0;
+}
+
+// ---- Ackermann (2026-12-20) ----
+// The game steers each steering wheel by (0x5b75330 on the 12-15 build): angle = a + ParallelSteering * (steer - a), with
+// a = atan2(wheelbase, |turn radius - the wheel's side offset|), the true Ackermann angle of that wheel. So 0 is full
+// Ackermann, 1 parallel, and nothing clamps it: above 1 the outer wheel turns more (anti-Ackermann, what drift cars run),
+// below 0 more than Ackermann. The plugin writes the value on the car and puts the car's own back when set to Stock.
+static int oParallel = -1;
+static double ackParallel(int v) { return 1.0 - (FIT[F_ACKER].zero + FIT[F_ACKER].step * v) / 100.0; }
+struct AckSet { Ref veh; float stock; };
+static std::map<uintptr_t, AckSet> ackSet;  // cars whose ParallelSteering the plugin changed, with the car's own value
+static void ackermannTick() {
+    if (oParallel < 0) return;
+    std::set<uintptr_t> live;
+    for (auto& c : cars) {
+        if (!usable(c.veh) || isBoatVehicle(c.veh.ptr)) continue;
+        int v = fitOf(c.id).v[0][F_ACKER];
+        if (!v) continue;
+        float want = (float)ackParallel(v);
+        float* p = (float*)(c.veh.ptr + oParallel);
+        auto it = ackSet.find(c.veh.ptr);
+        if (it == ackSet.end()) { ackSet[c.veh.ptr] = {c.veh, *p}; MT_LOG("ackermann: %s %.0f %% (ParallelSteering %.2f, its own %.2f)", objName(c.veh.ptr).c_str(), FIT[F_ACKER].zero + FIT[F_ACKER].step * v, want, *p); }
+        if (*p != want) *p = want;
+        live.insert(c.veh.ptr);
+    }
+    for (auto it = ackSet.begin(); it != ackSet.end();) {  // set back to Stock, switched off, or no longer drawn: the car's own value again
+        if (live.count(it->first)) { ++it; continue; }
+        if (usable(it->second.veh)) *(float*)(it->first + oParallel) = it->second.stock;
+        it = ackSet.erase(it);
+    }
+}
+
+// ---- Tyre pressure (2026-12-22) ----
+// A wheel's tyre is MHWheelComponent.TirePhysicsData, an MTTirePhysicsDataAsset shared by every car on that tyre. A wheel
+// with a pressure set gets its own copy (GameplayStatics.SpawnObject, kept from GC) with the pressure worked into the
+// game's own tyre numbers; Stock, the car going, or the tyre being changed puts the shared one back. The curves:
+// under-inflated grips a little more (more off-road), is slower to answer (softer sidewall), rolls heavier, heats
+// faster; over-inflated grips less, answers sharper, rolls lighter; both away from nominal wear faster.
+enum { TP_SMU, TP_DMU, TP_SPX, TP_SPY, TP_WARM, TP_WEAR, TP_MAXKG, TP_OFF, TP_RR, TP_PATCH, NTP };
+static const char* TPN[NTP] = {"StaticMu", "SlidingMu", "SpringX", "SpringY", "WarmUpSpeed", "WearRate", "MaxWeightKg", "OffroadFriction", "RollingResistanceCoeff", "PatchLengthCoefficient"};
+static int oSpringLen = -1;
+static int oTireData = -1, oTireParams = -1, tireParamsSize = 0, tpOff[NTP];
+static uintptr_t cTireAsset, fSpawnObj;
+// Live switches (re-read every 2 s, 12-22 purple hunt): Tyre = the wheel's own tyre copy, Spring = the corner sits lower,
+// Patch = the longer footprint (unverified, off by default). Off puts that part back to the car's own.
+static bool kPressTyre = true, kPressSpring = true, kPressPatch = false;
+static double pressRatio(int v) { return v ? (FIT[F_PRESS].zero + FIT[F_PRESS].step * v) / 100.0 : 1.0; }
+static void pressCurve(float* f, double r) {  // f: the params by TP_*, scaled in place for pressure ratio r (0.5 .. 1.5)
+    double lo = r < 1 ? 1 - r : 0, hi = r > 1 ? r - 1 : 0;
+    // 0.5: +25 %, 1.5: -25 % / -30 % sliding. More than a real tyre's: the user wants to feel it in a burnout (12-22).
+    f[TP_SMU] *= (float)(1 + 0.50 * lo - 0.50 * hi);
+    f[TP_DMU] *= (float)(1 + 0.50 * lo - 0.60 * hi);   // sliding loses more when hard
+    f[TP_SPX] *= (float)pow(r, 0.3);                   // tread stiffness, braking/traction response
+    f[TP_SPY] *= (float)(r < 1 ? pow(r, 0.6) : pow(r, 0.25));  // the sidewall: soft and slow below, a little sharper above
+    f[TP_WARM] *= (float)(1 / r);                      // a soft tyre flexes and heats
+    f[TP_WEAR] *= (float)(1 + 0.8 * (lo + hi));        // shoulders below, centre above
+    f[TP_OFF] *= (float)(1 + 0.4 * lo - 0.2 * hi);     // airing down for the dirt
+    f[TP_RR] *= (float)pow(r, -0.7);                   // 0.5: x1.6, 1.5: x0.75
+    // the footprint: patch length = load / coefficient (a tyre made for more load has a bigger one), so a soft tyre gets
+    // a smaller coefficient, a longer patch. 0.5: x0.71 (patch +41 %), 1.5: x1.22. Under test (12-22): if soft feels
+    // worse on grip instead of softer, the game reads it the other way round.
+    if (kPressPatch) f[TP_PATCH] *= (float)pow(r, 0.5);
+}
+// How much lower a corner sits on a soft tyre (cm, + = lower): a tyre's deflection goes with load / pressure, and at its
+// nominal pressure a car tyre is down ~1.5 cm, a truck's ~2.5, a bike's ~1. 0.5: +1.5 cm on a car, 1.5: -0.5 cm.
+static double pressSag(double maxKg, double r) {
+    double d0 = maxKg <= 350 ? 1.0 : maxKg <= 1000 ? 1.5 : 2.5;
+    return d0 * (1 / r - 1);
+}
+static double pressNominalBar(long long id, int axle) {  // the tyre's nominal by the load it is made for
+    double kg = 700;
+    if (const Car* c = carOfId(id))
+        for (auto& k : c->corners)
+            if (k.axle == axle && usable(k.wheel) && oTireData >= 0 && tpOff[TP_MAXKG] >= 0) {
+                uintptr_t a = get<uintptr_t>(k.wheel.ptr + oTireData);
+                if (a) { float m = get<float>(a + oTireParams + tpOff[TP_MAXKG]); if (m > 0) kg = m; }
+                break;
+            }
+    return kg <= 350 ? 2.5 : kg <= 1000 ? 2.3 : kg <= 2500 ? 4.0 : 8.0;
+}
+// ---- Brake force (2026-12-22) ----
+// MHWheelComponent.BrakeRatio, the wheel's share of the braking: the game copies it into the wheel's physics every step,
+// times the brake balance part's front or rear multiplier (0x5b15034 on the 12-15 build). Written here, put back on Stock.
+static int oBrakeRatio = -1;
+struct ForceSet { Ref wheel; float stock, mine; };
+static std::map<uintptr_t, ForceSet> forceSet;
+static void brakeForceTick() {
+    if (oBrakeRatio < 0) return;
+    std::set<uintptr_t> live;
+    for (auto& c : cars) {
+        if (!usable(c.veh) || isBoatVehicle(c.veh.ptr)) continue;
+        const Fit& f = fitOf(c.id);
+        for (auto& k : c.corners) {
+            int a = k.axle < 0 ? 0 : k.axle >= MAXAXLE ? MAXAXLE - 1 : k.axle;
+            if (!f.v[a][F_FORCE] || !usable(k.wheel)) continue;
+            float* p = (float*)(k.wheel.ptr + oBrakeRatio);
+            auto it = forceSet.find(k.wheel.ptr);
+            if (it == forceSet.end()) it = forceSet.insert({k.wheel.ptr, {k.wheel, *p, *p}}).first;
+            else if (*p != it->second.mine) it->second.stock = *p;  // the game gave the wheel another: that is its own now
+            float want = (float)(it->second.stock * fitNum(f, a, F_FORCE) / 100);
+            if (!_finite(want) || want < 0) want = it->second.stock;
+            if (*p != want) { *p = want; MT_LOG("brake force: %s %.3f -> %.3f", objName(k.wheel.ptr).c_str(), it->second.stock, want); }
+            it->second.mine = want;
+            live.insert(k.wheel.ptr);
+        }
+    }
+    for (auto it = forceSet.begin(); it != forceSet.end();) {
+        if (live.count(it->first)) { ++it; continue; }
+        if (usable(it->second.wheel) && get<float>(it->first + oBrakeRatio) == it->second.mine) *(float*)(it->first + oBrakeRatio) = it->second.stock;
+        it = forceSet.erase(it);
+    }
+}
+struct PressSet { Ref wheel; uintptr_t stock = 0, mine = 0, live = 0; int v = 0; float springStock = 0, springMine = 0; };
+static std::map<uintptr_t, PressSet> pressSet;              // wheel -> its own tyre
+static std::map<std::pair<uintptr_t, int>, uintptr_t> pressCopies;  // (shared tyre, setting) -> the copy, reused
+static uintptr_t pressCopy(uintptr_t stock, int v) {
+    auto key = std::make_pair(stock, v * 2 + (kPressPatch ? 1 : 0));
+    auto it = pressCopies.find(key);
+    if (it != pressCopies.end()) return it->second;
+    unsigned char p[0x40] = {0};
+    memcpy(p + off(fSpawnObj, "ObjectClass"), &cTireAsset, 8);
+    memcpy(p + off(fSpawnObj, "Outer"), &stock, 8);
+    api->process_event(gameplayCDO, fSpawnObj, p);
+    uintptr_t mine = get<uintptr_t>((uintptr_t)p + off(fSpawnObj, "ReturnValue"));
+    if (!mine) return 0;
+    api->keep(mine); api->keep(stock);  // the shared one too: with no wheel pointing at it, it could be collected before it goes back
+    static unsigned char buf[0x100];
+    rd(stock + oTireParams, buf, tireParamsSize);
+    float f[NTP];
+    for (int i = 0; i < NTP; i++) memcpy(&f[i], buf + tpOff[i], 4);
+    float before[NTP]; memcpy(before, f, sizeof f);
+    pressCurve(f, pressRatio(v));
+    for (int i = 0; i < NTP; i++) if (!_finite(f[i]) || f[i] < 0) f[i] = before[i];  // never a broken number into the tyre
+    for (int i = 0; i < NTP; i++) memcpy(buf + tpOff[i], &f[i], 4);
+    api->write(mine + oTireParams, buf, tireParamsSize);
+    MT_LOG("tyre pressure: %s at %.1f %% -> mu %.3f/%.3f (was %.3f/%.3f), springY %.0f (was %.0f), rolling %.4f (was %.4f), patch coef %.0f (was %.0f)",
+           objName(stock).c_str(), pressRatio(v) * 100, f[TP_SMU], f[TP_DMU], before[TP_SMU], before[TP_DMU], f[TP_SPY], before[TP_SPY], f[TP_RR], before[TP_RR], f[TP_PATCH], before[TP_PATCH]);
+    return pressCopies[key] = mine;
+}
+// The physics never looks at the asset: MHWheelComponent.BrushTirePhysics starts with the wheel's own copy of its numbers,
+// taken when the wheel is made (all 3152 wheels of the 11-11 dump). So a pressure set on the asset alone changed nothing.
+// Written only over numbers that are known: the shared tyre's, or the ones written here before.
+static int oBrush = -1;
+static void pressLive(PressSet& ps, uintptr_t want) {
+    if (oBrush < 0 || !want || tireParamsSize > 0x100) return;
+    uintptr_t from = ps.live ? ps.live : ps.stock;
+    if (!from || from == want) return;
+    unsigned char now[0x100], was[0x100], to[0x100];
+    uintptr_t at = ps.wheel.ptr + oBrush;
+    if (!api->read(at, now, tireParamsSize) || !api->read(from + oTireParams, was, tireParamsSize) || !api->read(want + oTireParams, to, tireParamsSize)) return;
+    if (memcmp(now, to, tireParamsSize) != 0) {
+        if (memcmp(now, was, tireParamsSize) != 0) {  // a wheel still being made has the class's numbers: tried again next tick
+            static int told;
+            if (told++ < 3) MT_LOG("tyre pressure: %s runs on numbers that are not its tyre's -- waiting", objName(ps.wheel.ptr).c_str());
+            return;
+        }
+        api->write(at, to, tireParamsSize);
+        float mu[2]; memcpy(&mu[0], to + tpOff[TP_SMU], 4); memcpy(&mu[1], to + tpOff[TP_DMU], 4);
+        MT_LOG("tyre pressure: %s drives on mu %.3f/%.3f", objName(ps.wheel.ptr).c_str(), mu[0], mu[1]);
+    }
+    ps.live = want == ps.stock ? 0 : want;
+}
+static void pressureTick() {
+    if (oTireData < 0) return;
+    static DWORD iniAt;
+    DWORD now = GetTickCount();
+    if ((int)(now - iniAt) >= 0) {
+        iniAt = now + 2000;
+        bool t = iniInt(L"suspension_tuning.ini", L"SuspensionTuning", L"PressureTyre", 1) != 0, sp = iniInt(L"suspension_tuning.ini", L"SuspensionTuning", L"PressureSpring", 1) != 0,
+             pa = iniInt(L"suspension_tuning.ini", L"SuspensionTuning", L"PressurePatch", 0) != 0;
+        if (t != kPressTyre || sp != kPressSpring || pa != kPressPatch) {
+            MT_LOG("tyre pressure: tyre %d, spring %d, patch %d", (int)t, (int)sp, (int)pa);
+            if (pa != kPressPatch) for (auto& [w, ps] : pressSet) ps.v = -1;  // the copies change: made again
+        }
+        kPressTyre = t; kPressSpring = sp; kPressPatch = pa;
+        bool dry = iniInt(L"suspension_tuning.ini", L"SuspensionTuning", L"MenuDry", 0) != 0;
+        if (dry != kMenuDry) { MT_LOG("Brakes & Suspension: MenuDry %d (the page changes nothing on the car)", (int)dry); dryId = -1; }
+        kMenuDry = dry;
+    }
+    std::set<uintptr_t> live;
+    for (auto& c : cars) {
+        if (!usable(c.veh) || isBoatVehicle(c.veh.ptr)) continue;
+        for (auto& k : c.corners) {
+            if (!usable(k.wheel)) continue;
+            int v = fitOf(c.id).v[k.axle < 0 ? 0 : k.axle >= MAXAXLE ? MAXAXLE - 1 : k.axle][F_PRESS];
+            if (!v) continue;
+            uintptr_t* slot = (uintptr_t*)(k.wheel.ptr + oTireData);
+            float* spring = oSpringLen >= 0 ? (float*)(k.wheel.ptr + oSpringLen) : nullptr;
+            PressSet& ps = pressSet[k.wheel.ptr];
+            ps.wheel = k.wheel;
+            // the tyre: its own copy; the game putting another one on (a tyre part changed) starts again from that
+            if (ps.mine && *slot != ps.mine) ps.stock = ps.mine = ps.live = 0;
+            if (kPressTyre) {
+                if (!ps.stock) ps.stock = *slot;
+                if (ps.stock && (!ps.mine || ps.v != v)) { if (uintptr_t m = pressCopy(ps.stock, v)) { *slot = m; ps.mine = m; } }
+                pressLive(ps, ps.mine);
+            }
+            else if (ps.mine) { pressLive(ps, ps.stock); *slot = ps.stock; ps.stock = ps.mine = ps.live = 0; }
+            // the spring: a shorter one at rest, never under half its own length
+            if (spring) {
+                if (ps.springMine && *spring != ps.springMine) ps.springStock = ps.springMine = 0;
+                if (kPressSpring && (!ps.springMine || ps.v != v)) {
+                    if (!ps.springMine) ps.springStock = *spring;
+                    uintptr_t a = ps.stock ? ps.stock : *slot;
+                    float kg = a && tpOff[TP_MAXKG] >= 0 ? get<float>(a + oTireParams + tpOff[TP_MAXKG]) : 700;
+                    double want = ps.springStock - pressSag(kg > 0 ? kg : 700, pressRatio(v));
+                    if (want < ps.springStock * 0.5) want = ps.springStock * 0.5;
+                    ps.springMine = _finite(want) ? (float)want : ps.springStock;
+                    *spring = ps.springMine;
+                    MT_LOG("tyre pressure: %s spring %.2f -> %.2f cm", objName(k.wheel.ptr).c_str(), ps.springStock, ps.springMine);
+                }
+                else if (!kPressSpring && ps.springMine) { *spring = ps.springStock; ps.springStock = ps.springMine = 0; }
+            }
+            ps.v = v;
+            live.insert(k.wheel.ptr);
+        }
+    }
+    for (auto it = pressSet.begin(); it != pressSet.end();) {  // Stock again, switched off, or no longer drawn: the car's own back
+        if (live.count(it->first)) { ++it; continue; }
+        if (usable(it->second.wheel)) {
+            if (it->second.live && get<uintptr_t>(it->first + oTireData) == it->second.mine) pressLive(it->second, it->second.stock);
+            if (it->second.mine && get<uintptr_t>(it->first + oTireData) == it->second.mine) *(uintptr_t*)(it->first + oTireData) = it->second.stock;
+            if (oSpringLen >= 0 && it->second.springMine && get<float>(it->first + oSpringLen) == it->second.springMine) *(float*)(it->first + oSpringLen) = it->second.springStock;
+        }
+        it = pressSet.erase(it);
+    }
+}
+
+// The purple hunt (12-22: gone with the plugin off, and neither the pieces nor the car's position ever broke). Looks at what
+// the camera sees and at the game's own numbers for each tuned wheel, and logs the first to stop being a number, once per
+// place. A physics block also holds pointers and indices that read as NaN, so only a float that was fine before counts.
+// Only the exact values arithmetic makes (12-22: halves of doubles and pointers matched anything looser), where a sane number was.
+static bool badBits(uint32_t b) { return b == 0x7FC00000 || b == 0xFFC00000 || b == 0x7F800000 || b == 0xFF800000; }
+static int nanScan(const uint32_t* was, const uint32_t* is, int n) {  // the first float gone bad, or -1
+    for (int i = 0; i < n; i++) {
+        bool wide = (i & 1) && !is[i - 1] && ((is[i] & 0x7FFFFFFF) == 0x7FF80000 || (is[i] & 0x7FFFFFFF) == 0x7FF00000);  // a double
+        if (wide) { double d; memcpy(&d, &was[i - 1], 8); if (d == 0 || (fabs(d) > 1e-9 && fabs(d) < 1e9)) return i; continue; }
+        if (!badBits(is[i])) continue;
+        float f; memcpy(&f, &was[i], 4);
+        if (f != 0 && !(fabsf(f) > 1e-9f && fabsf(f) < 1e7f)) continue;
+        if (f != 0 && !(was[i] & 0xFFFF)) continue;  // no float: a 16-bit value in the high half (+0x480, false hits every minute)
+        uint32_t hi = is[i | 1];  // the low half of a heap or exe pointer is no float
+        if (!(i & 1) && i + 1 < n && hi && hi < 0x8000) continue;
+        return i;
+    }
+    return -1;
+}
+static void nanWatch() {
+    static std::set<uintptr_t> told;
+    static std::map<uintptr_t, std::vector<uint32_t>> last;  // by physics block
+    if (told.size() > 12) return;  // the first ones say it
+    auto fine = [](V v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+    auto tell = [&](uintptr_t key, const Car* c, const Corner* k, const char* what) {
+        if (!told.insert(key).second) return;
+        std::string car = c ? objName(c->veh.ptr) : "-", wheel = k ? objName(k->wheel.ptr) : "-";
+        MT_LOG("BROKEN: %s | %s %s | axle %d, %.0f km/h, camber multiplier %g, camber %.1f, pressure %.0f %%, tyre asset %s", what, car.c_str(), wheel.c_str(),
+               k ? k->axle + 1 : 0, c ? c->kmh : 0, camThrustSet, c && k ? geoOf(c->id, k->axle).camber : 0,
+               c && k ? pressRatio(fitOf(c->id).v[k->axle < MAXAXLE ? k->axle : MAXAXLE - 1][F_PRESS]) * 100 : 0, k && oTireData >= 0 && pressSet.count(k->wheel.ptr) ? "ours" : "stock");
+    };
+    std::set<uintptr_t> live;
+    for (auto& c : cars) {
+        if (!usable(c.veh)) continue;
+        if (V at{}; c.corners.size() && camera(c.veh.ptr, at) && !fine(at)) tell(1, &c, nullptr, "the camera's position");
+        V at{}; api->process_event(c.veh.ptr, fLoc, &at);
+        if (!fine(at)) tell(c.veh.ptr, &c, nullptr, "the car's position");
+        for (auto& k : c.corners) {
+            if (!usable(k.wheel)) continue;
+            if (!fine(readV(k.wheel.ptr + oRelLoc)) || !fine(readV(k.wheel.ptr + oRelRot))) tell(k.wheel.ptr, &c, &k, "the wheel's position or rotation");
+            if (!k.sim || simSize <= 0) continue;
+            std::vector<uint32_t> b(simSize / 4);
+            if (!rd(k.sim, b.data(), b.size() * 4)) continue;
+            live.insert(k.sim);
+            auto& was = last[k.sim];
+            int i = was.size() == b.size() ? nanScan(was.data(), b.data(), (int)b.size()) : -1;
+            if (i >= 0) { char w[96]; float f; memcpy(&f, &was[i], 4); sprintf_s(w, "the game's wheel physics +0x%x (was %g)", i * 4, f); tell(k.sim, &c, &k, w); }
+            was = std::move(b);
+        }
+    }
+    for (auto it = last.begin(); it != last.end();) it = live.count(it->first) ? std::next(it) : last.erase(it);
+}
+
+// How far a soft tyre is drawn into the road (cm, vehicle up): its extra deflection over nominal. The game's tyre is
+// rigid, so the hub, brake and tyre go down together and the bottom of the tyre sinks below the surface, the bulge a
+// rigid mesh can show. The body comes down as much through the shorter spring. A hard tyre: nothing (it cannot float).
+static double tyreSink(long long id, const Corner& k) {
+    int v = fitOf(id).v[k.axle < 0 ? 0 : k.axle >= MAXAXLE ? MAXAXLE - 1 : k.axle][F_PRESS];
+    if (!v || oTireData < 0 || !usable(k.wheel)) return 0;
+    auto it = pressSet.find(k.wheel.ptr);
+    uintptr_t a = it != pressSet.end() ? it->second.stock : get<uintptr_t>(k.wheel.ptr + oTireData);
+    float kg = a && tpOff[TP_MAXKG] >= 0 ? get<float>(a + oTireParams + tpOff[TP_MAXKG]) : 700;
+    double d = pressSag(kg > 0 ? kg : 700, pressRatio(v));
+    return d > 0 && _finite(d) ? d : 0;
+}
+
 static void tick(void*) {
+    camberTick(GetTickCount());
+    ackermannTick();
+    pressureTick();
+    brakeForceTick();
+    gStep = "nan watch"; if (loggingOn()) nanWatch();
     if (lock.try_lock()) {
         if (!found.empty()) { candidates.swap(found); found.clear(); rests.swap(foundRest); foundRest.clear(); }
         lock.unlock();
@@ -1696,7 +2526,7 @@ static void tick(void*) {
         bool haveCam = false;
         for (int i = 0; i < (int)candidates.size(); i++) {
             if (!usable(candidates[i])) continue;
-            if (!haveCam) { cam = camera(candidates[i].ptr); haveCam = true; }
+            if (!haveCam) { if (!camera(candidates[i].ptr, cam)) return; haveCam = true; }  // no world to touch (12-22: stripping the cars of a dying one faulted, 5 s stuck)
             if (aiDriven(candidates[i].ptr)) continue;  // traffic and AI drivers: no parts (2026-11-09: FPS with NPCs)
             V at{};
             api->process_event(candidates[i].ptr, fLoc, &at);
@@ -1708,11 +2538,17 @@ static void tick(void*) {
         for (auto& c : cars) {
             bool keep = false;
             for (auto& n : nearby) keep = keep || candidates[n.second].ptr == c.veh.ptr;
-            if (!keep) c.veh.ptr = 0;  // dropped below
+            // camber or toe switched on or off since it was decorated: dropped and decorated again, with or without tyres
+            // (held 1.5 s first: the Tuning page and the car's saved copy disagree for a moment while it is edited)
+            if (keep && kTireVisual && c.id && (alignedFit(c.id) || pressedFit(c.id)) != c.tyresWanted) {
+                if (!c.flipAt) c.flipAt = now | 1;
+                else if ((int)(now - c.flipAt) > 1500) keep = false;
+            } else c.flipAt = 0;
+            if (!keep) c.drop = true;  // dropped below
         }
         for (size_t i = 0; i < cars.size();) {
-            if (!cars[i].veh.ptr) {
-                for (auto& k : cars[i].corners) for (auto& p : k.piece) if (usable(p)) api->process_event(p.ptr, fDestroy, &p.ptr);
+            if (cars[i].drop) {
+                strip(cars[i]);
                 cars[i] = std::move(cars.back()); cars.pop_back(); continue;
             }
             i++;
@@ -1725,7 +2561,7 @@ static void tick(void*) {
             gStep = "decorate"; if (assets(candidates[n.second].ptr)) decorate(candidates[n.second]);
             break;
         }
-        if (loggingOn() && (int)(now - logAt) >= 0 && !cars.empty() && !nearby.empty()) {
+        if (kDebug && (int)(now - logAt) >= 0 && !cars.empty() && !nearby.empty()) {
             logAt = now + 3000;
             for (auto& c : cars)
                 if (c.veh.ptr == candidates[nearby[0].second].ptr) {
@@ -1739,7 +2575,7 @@ static void tick(void*) {
         }
     }
     // sync probe: does the wheel's RelativeLocation move as often as the wheel is drawn moving?
-    if (loggingOn() && !cars.empty() && !cars[0].corners.empty() && usable(cars[0].corners[0].wheel)) {
+    if (kDebug && !cars.empty() && !cars[0].corners.empty() && usable(cars[0].corners[0].wheel)) {
         static DWORD probeAt; static int nTick, nRel, nWorld; static V lastRel, lastW; static double worst;
         uintptr_t w = cars[0].corners[0].wheel.ptr, par = get<uintptr_t>(w + oParent);
         V rel = readV(w + oRelLoc), ww{}, pw{};
@@ -1777,10 +2613,13 @@ static void tick(void*) {
                     c.resentAt = now + 5000;
                     sendFit(c.veh.ptr, fitOf(c.id), c.axles);
                     for (auto& k : c.corners) k.lastLoc.x = 1e9;
-                } else if (carries && memcmp(&f, &fitOf(c.id), sizeof f) != 0) {
+                } else if (carries && memcmp(&f, &fitOf(c.id), sizeof f) != 0 &&
+                           !(sentFits.count(c.id) && (int)(sentFits[c.id].second - now) > 0 &&
+                             memcmp(&sentFits[c.id].first, &fitOf(c.id), sizeof f) == 0)) {  // not the old list before our send comes back
                     fits[c.id] = f;
                     for (auto& k : c.corners) k.lastLoc.x = 1e9;
                     if (fp.open && fp.id == c.id) fitRefresh();
+                    if (pn.w && fp.id == c.id) panelRefresh();
                 }
             }
             gStep = "kit"; std::string key = fittedBrake(c.veh.ptr);
@@ -1836,7 +2675,7 @@ static void tick(void*) {
                         setMat(k.piece[P_CTOP], paint[PC_DAMPER] ? use[PC_DAMPER] : mats[M_YELLOW]);
                     } else if (!k.prop) setMat(k.piece[P_SHOCK], paint[PC_DAMPER] ? use[PC_DAMPER] : mats[M_BODY]);  // the prop's one section keeps its own look
                 }
-                if (loggingOn()) {
+                if (kDebug) {
                     std::string names;
                     if (oBodyColors >= 0) {
                         uintptr_t data = get<uintptr_t>(c.veh.ptr + oBodyColors);
@@ -1850,6 +2689,8 @@ static void tick(void*) {
                 }
             }
         }
+        gStep = "tyre materials";
+        for (auto& k : c.corners) syncTyreMats(k, now);
         gStep = "dirt";
         if (kits && kDirt && brakeMesh && dirtReady())
             for (auto& k : c.corners) {
@@ -1867,10 +2708,10 @@ static void tick(void*) {
             if (!usable(k.wheel)) continue;
             V hub = readV(k.wheel.ptr + oRelLoc), sc = readV(k.wheel.ptr + oRelScale);
             Geo g = geoOf(c.id, k.axle);
-            // The steer, without the plugin's own camber and toe: they tilt the axle and turn it,
-            // and reading them back as a steering angle made the plugin re-pose the whole
-            // suspension every frame (2026-11-17: "the wheels are constantly trying to respawn").
-            double steer = steerOf(k.wheel.ptr, -k.side * g.camber, -k.side * g.toe);
+            // The game's own steer. Since the plugin stopped writing the alignment on the wheel (846a594), taking the
+            // camber and toe off it here worked on the spin-dependent rotator and made the knuckle and the rods wobble
+            // with the wheel's turning (12-16, "the knuckle is rotating constantly"). pose() puts the alignment back on.
+            double steer = steerOf(k.wheel.ptr);  // the game's own steer: the alignment is not on its wheel any more
             if (len(sub(sc, k.lastScale)) > 1e-4) { k.lastScale = sc; measure(k, sc); k.lastLoc.x = 1e9; }  // wheel size tuned
             double rr[3]; rd(k.wheel.ptr + oRelRot, rr, sizeof rr);  // Pitch, Yaw, Roll: the wheel's spin is its pitch
             k.spin = kSpin ? -rr[0] * PI / 180 : 0;
@@ -1890,7 +2731,7 @@ static void tick(void*) {
             // wheel respawn constantly").
             if (len(sub(hub, k.lastLoc)) < 0.05 && fabs(steer - k.lastSteer) < 0.002 && fabs(k.spin - k.lastSpin) < 0.004) continue;
             k.lastLoc = hub; k.lastSteer = steer; k.lastSpin = k.spin;
-            gStep = "pose"; pose(k, hub, steer, c.kitMm, geoOf(c.id, k.axle)); k.posed = true;
+            gStep = "pose"; { Geo gp = geoOf(c.id, k.axle); if (c.tyresWanted) hub.z -= tyreSink(c.id, k); pose(k, hub, steer, c.kitMm, gp); placeTyre(k, hub, gp); } k.posed = true;
         }
     }
 }
@@ -2012,13 +2853,20 @@ static DWORD WINAPI run(LPVOID) {
     kInset = iniNum(L"suspension_tuning.ini", L"SuspensionTuning", L"BrakeInset", 0.25);
     kFlip = iniInt(L"suspension_tuning.ini", L"SuspensionTuning", L"FlipShock", 0) != 0;
     kPaintSlots = iniInt(L"suspension_tuning.ini", L"SuspensionTuning", L"PaintSlots", 1) != 0;
-    kDirt = iniInt(L"suspension_tuning.ini", L"SuspensionTuning", L"Dirt", 1) != 0;
+    // Off by default (12-16): copying the wheel's dirt parameters onto the pieces made the screen flicker purple (the
+    // bisect: Dirt=1 purple, Dirt=0 clean, PaintSlots either way) -- likely a dirt render target bound where the pieces'
+    // material wants a plain texture. The drawn tyres take the wheel's own materials instead (syncTyreMats).
+    kDebug = iniInt(L"suspension_tuning.ini", L"SuspensionTuning", L"Debug", 0) != 0;
+    kDirt = false;  // off for good: it was the purple flicker (12-16), and the 11-25 release wrote Dirt=1 into players' inis
     kSpin = iniInt(L"suspension_tuning.ini", L"SuspensionTuning", L"Spin", 1) != 0;
-    kAlignment = iniInt(L"suspension_tuning.ini", L"SuspensionTuning", L"Alignment", 1) != 0;
-    // Off by default: the first version of this crashed the game while it decorated a car
-    // (2026-11-17 16:53), and a camber is not worth a crash. It is the switch to turn when
-    // that is understood.
-    kTireVisual = iniInt(L"suspension_tuning.ini", L"SuspensionTuning", L"TyreVisual", 0) != 0;
+    kAlignment = true;  // always on, whatever an old ini says (12-18, the user: "set it to 1, as we gonna ship this")
+    // On again (2026-12-16, the user: camber, visual first). The 11-17 16:53 crash it was blamed on ran
+    // with the camera watch on, the re-entrancy that crashed again at 17:34 on its own (c91011d); the
+    // tyres are now drawn only on a car with a camber or toe, and the game's wheels come back with strip().
+    // always on: 11-17..12-16 its default was 0, and the loader writes a default into the ini -- every player of the
+    // 11-25 release carries TyreVisual=0 and saw the knuckle lean but never the tyre (12-18, Tommy's log)
+    kTireVisual = true;
+    if (kTireVisual && !mathCheck()) { kTireVisual = false; MT_LOG("tyre maths self-check failed: the alignment is not drawn"); }
     kSettleMs = 1000 * iniInt(L"suspension_tuning.ini", L"SuspensionTuning", L"SettleSeconds", 10);
     MT_LOG("paint entries %s (after %d s), dirt %s, spin %s", kPaintSlots ? "on" : "OFF", kSettleMs / 1000, kDirt ? "on" : "OFF", kSpin ? "on" : "OFF");
     MT_LOG("alignment: camber, toe and caster are per axle in the Tuning page (camber %.1f, toe %.1f, caster %.1f by default)",
@@ -2039,7 +2887,6 @@ static DWORD WINAPI run(LPVOID) {
     fCompLoc = api->find_object("Function", "K2_GetComponentLocation", "SceneComponent");
     fCollision = api->find_object("Function", "SetCollisionEnabled", "PrimitiveComponent");
     fSetVisComp = api->find_object("Function", "SetVisibility", "SceneComponent");
-    if (cVeh) oWheelVis = off(cVeh, "WheelVisualComponent");
     fShadow = api->find_object("Function", "SetCastShadow", "PrimitiveComponent");
     fSetMaterial = api->find_object("Function", "SetMaterial", "PrimitiveComponent");
     fDestroy = api->find_object("Function", "K2_DestroyComponent", "ActorComponent");
@@ -2063,7 +2910,34 @@ static DWORD WINAPI run(LPVOID) {
         if (!p) { MT_LOG("FAILED: engine functions not found -- nothing drawn"); return 0; }
     oWheels = off(cVeh, "Wheels"); oRoot = off(cActor, "RootComponent"); oStaticMesh = off(cMesh, "StaticMesh");
     oRelLoc = off(cScene, "RelativeLocation"); oRelRot = off(cScene, "RelativeRotation"); oRelScale = off(cScene, "RelativeScale3D");
-    if (cWheel) oCaster = off(cWheel, "CasterDegree");
+    if (cWheel) { oCaster = off(cWheel, "CasterDegree"); oSteer = off(cWheel, "bSteer"); }
+    if (cVeh) oParallel = off(cVeh, "ParallelSteering");
+    MT_LOG("ackermann: %s", oParallel >= 0 ? "on (MTVehicle.ParallelSteering)" : "OFF: ParallelSteering not found");
+    {   // tyre pressure: the wheel's tyre asset, its params struct and the fields the curves touch
+        cTireAsset = api->find_object("Class", "MTTirePhysicsDataAsset", "/Script/MotorTown");
+        fSpawnObj = api->find_object("Function", "SpawnObject", "GameplayStatics");
+        uintptr_t sTire = api->find_object("ScriptStruct", "MTTirePhysicsParams", "/Script/MotorTown");
+        bool ok = cWheel && cTireAsset && fSpawnObj && sTire && off(fSpawnObj, "ObjectClass") >= 0 && off(fSpawnObj, "Outer") >= 0 && off(fSpawnObj, "ReturnValue") >= 0;
+        if (ok) { oTireData = off(cWheel, "TirePhysicsData"); oTireParams = off(cTireAsset, "TirePhysicsParams"); tireParamsSize = get<int>(sTire + L().struct_child_props + 8); }
+        for (int i = 0; ok && i < NTP; i++) { tpOff[i] = off(sTire, TPN[i]); ok = tpOff[i] >= 0 && tpOff[i] + 4 <= tireParamsSize; }
+        ok = ok && oTireData >= 0 && oTireParams >= 0 && tireParamsSize > 0 && tireParamsSize <= 0x100;
+        if (!ok) oTireData = -1;
+        if (ok) oSpringLen = off(cWheel, "SpringLength");
+        if (ok) oBrush = off(cWheel, "BrushTirePhysics");
+        oBrakeRatio = off(cWheel, "BrakeRatio");
+        {  // the saved words hold every setting: an 8th word is needed past 168 bits
+            int bits = 0; for (int i = 1; i < NFIT; i++) bits += bitsOf(FIT[i].top);
+            int in[NFIT], out[NFIT]; uint32_t w[FIT_WORDS]; bool same = bits <= 24 * FIT_WORDS;
+            for (int i = 0; i < NFIT; i++) in[i] = FIT[i].top;
+            packAxle(in, w); unpackAxle(w, out);
+            for (int i = 1; i < NFIT; i++) same = same && in[i] == out[i];
+            MT_LOG("brake force: field at %d | settings: %d bits, %s", oBrakeRatio, bits, same ? "saved and read back whole" : "SELF-CHECK FAILED");
+        }
+        MT_LOG("tyre pressure: %s (asset size %d, params at 0x%x + %d, the wheel's own at 0x%x)", ok ? "on (own copy of MTTirePhysicsDataAsset per tuned wheel)" : "OFF: tyre fields not found",
+               cTireAsset ? get<int>(cTireAsset + L().struct_child_props + 8) : -1, oTireParams, tireParamsSize, oBrush);
+        int bits = 0; for (int i = 1; i < NFIT; i++) bits += bitsOf(FIT[i].top);
+        if (bits > 24 * FIT_WORDS) MT_LOG("BUG: the rows need %d bits, the car carries %d -- the last ones are lost", bits, 24 * FIT_WORDS);
+    }
     oParent = off(cScene, "AttachParent");
     if (uintptr_t sPart = api->find_object("ScriptStruct", "MTVehiclePart", "/Script/MotorTown")) {
         oParts = off(cVeh, "Net_Parts"); oPartKey = off(sPart, "Key"); oPartSlot = off(sPart, "Slot");
@@ -2105,12 +2979,13 @@ static DWORD WINAPI run(LPVOID) {
     for (int o : {oWheels, oRoot, oStaticMesh, oRelLoc, oRelRot, oRelScale, oParent, pXf, pXfTeleport})
         if (o < 0) { MT_LOG("FAILED: layout not found -- nothing drawn"); return 0; }
     MT_LOG("ready: Range %d m, MaxVehicles %d, BrakeInset %.2f", kRange, kMax, kInset);
+    camberPatch();
 
     if (uintptr_t fSend = api->find_object("Function", "ServerSetVehicleCustomization", "MotorTownPlayerController")) {
         uintptr_t sCust = api->find_object("ScriptStruct", "MTVehicleCustomization", "/Script/MotorTown");
         pSendCust = off(fSend, "Customization"); oCustColors = sCust ? off(sCust, "BodyColors") : -1;
         static const char* kSend[] = {"ServerSetVehicleCustomization"};
-        if (loggingOn()) {
+        if (kDebug) {
             MT_LOG("paint probe %s", api->watch_functions(kSend, 1, onSendCustom, nullptr) ? "on" : "OFF");
             CloseHandle(CreateThread(nullptr, 0, paintWatch, nullptr, 0, nullptr));
         }
@@ -2159,6 +3034,10 @@ static DWORD WINAPI run(LPVOID) {
     }
     static const char* kConstruct[] = {"Construct"};
     if (canTune) canTune = api->watch_functions(kConstruct, 1, onScreenBuilt, nullptr) != 0;
+    {
+        uint32_t was[6] = {0x3F800000, 0, 5, 0, 0xFFFFFFFF, 0}, ok[6] = {0x40000000, 0, 0x7F912340, 0x1FF, 0x7FC00000, 0xFFFFFFFF}, bad[6] = {0x3F800000, 0x7FC00000, 5, 0, 0xFFFFFFFF, 0};
+        MT_LOG("nan watch: %s", nanScan(was, ok, 6) == -1 && nanScan(was, bad, 6) == 1 ? "on" : "SELF-CHECK FAILED");
+    }
     MT_LOG("Tuning > Brakes & Suspension %s", canTune ? "ready" : "OFF -- a piece of the Tuning screen is missing");
     CloseHandle(CreateThread(nullptr, 0, pump, nullptr, 0, nullptr));
     for (DWORD scanAt = GetTickCount();;) {
